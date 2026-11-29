@@ -391,12 +391,14 @@ Neither needs GPU acceleration.
       repository and applied exactly to the pinned source when Lanai builds the client;
       a patch that does not apply exactly stops the build. A client built this way
       counts as the pinned build for requirement 8. The patches add no message and
-      change no message's format. They change only four things: when the client sends
+      change no message's format. They change only five things: when the client sends
       the window-size message it already sends, that the pointer scale stays as it was
       across a restart of the Looking Glass host in Windows (the frame size and the
       window set the scale; a restart by itself changes neither, and a frame of a new
       size recomputes it), that the client counts the frames it receives and notices
-      when they stop, and what the client logs, including the two stall lines the
+      when they stop, that the client connects input and clipboard again when the host
+      drops them while the session stays valid (so the mouse works again once a stalled
+      window recovers), and what the client logs, including the two stall lines the
       recovery bullet reads. The IDD stays the pinned build. The
       patches carry Looking Glass's license (GPL-2.0-or-later): its full text ships
       beside them, and the README and, where its format allows, the manifest say that
@@ -718,4 +720,5 @@ the repository public, tagging a release, or submitting to the marketplace.
 | spec | John | 2026-10-25 | Pointer scale amendment, from `client-restart-scale/plan.md` (its requirement 4; reviewed in that plan's gate, which John accepted): after the computer wakes from sleep, the Looking Glass host in Windows restarts and the client reset the pointer scale to 1.0, so on a display at scale 2 the mouse reached only the top-left quarter of Windows (`proofs.md`, "Pointer scale after a host restart"). Requirement 12 now lets the patches keep the pointer scale across a host restart, and both upgrade messages for an old client name the mouse fix |
 | spec | John | 2026-11-23 | Leak guard amendment, from `resize-hang/plan.md` (part E, its requirements 15, 16 and 18; three design review rounds, and John chose the guard as decision 4): requirement 12 gets a leak guard bullet, and requirement 27 names the guard restart as the task's own action, which nothing from the host or the client's log can start. |
 | spec | John | 2026-11-21 | Resize hang amendment, from `resize-hang/plan.md` (its requirement 15; the design had four review rounds, the fourth approved by John past the cap, and John accepted decision 3): requirement 12's asks wait for the window to hold its size for 2 s and keep 4 s apart, with retries after 4, 5, 10 and 20 s; a resize is matched within 7 s of its last size change; the patches may also count frames, notice a stall and log it; a new recovery bullet; and requirement 27's channel may carry the fixed restart line, which the scale task acts on only after the driver's log shows the hang. The implementation review is pending. |
+| spec | John | 2026-11-28 | Input rejoin amendment, from `client-stall/plan.md` (its requirement 4): when the client misses one queue's deadline, as when the window stalls on a hidden workspace, the host drops it from every queue, and the pinned client connects input and clipboard only at session start, so the mouse stayed dead after the picture came back. Requirement 12 now lets the patches connect them again while the session stays valid. The old-client messages stay as they are (that plan says why). |
 | spec | John | 2026-10-27 | Automatic client update amendment, from `client-auto-update/spec.md` (its requirement 8; reviewed in that spec's gate, which John accepted): an old client is updated by Lanai itself, with no click. Two spec text changes and one README change: requirement 12's old-client bullet says Lanai runs the build step by itself, the panel says the window is updating while it runs, the close-and-reopen words show only while a window that opened before the install is open (and `lanai build-client` still says them), and the step is named only once Lanai's own tries end; row 12b's "Upgrade:" clause says the same; the README's upgrade paragraph follows |
