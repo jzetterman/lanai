@@ -2208,6 +2208,20 @@ spec, plan and review gates before it is built.
   gone. Built (client-log-keep): at all three points, Lanai first copies the end
   (up to 16 MiB) of a non-empty old log to `$RUN/client.log.1`, keeping three
   previous logs; see `docs/plugin/client-log/plan.md`.
+- **Make install and update plain for users.** John's call (2026-11-24): both
+  are too technical. The resize-hang update (PR #30) took three steps, each
+  from a different place: `omarchy plugin update` and `omarchy-restart-shell`
+  in a terminal, then a client rebuild in the background, then a Windows
+  shutdown and Run setup again in More actions, which also turns the Windows
+  lock off again. Install asks for a terminal, a Lanai checkout to run
+  `bin/lanai-copy`, and a hand edit of `settings.json` for a rehearsal copy.
+  Wanted: one plain action for each, started from the panel, with words that
+  say what changes and why and no commands or file paths. Open design
+  questions for its spec: whether Lanai can pull its own update and reload
+  the panel without a terminal; how the Windows task updates without a full
+  setup round or the lock change; and how install picks the Windows disk and
+  makes the rehearsal copy from the panel. Goes with "Show VM updates in
+  Windows, and cut the panel's status text" above.
 
 ## Follow-on: live scale (John, 2026-10-10)
 

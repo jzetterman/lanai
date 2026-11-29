@@ -1,0 +1,746 @@
+Subject: client: reconnect input and clipboard after the host drops them
+
+The host drops a client from every LGMP queue when the client misses one
+queue's deadline (1 s), for example when a stalled render thread holds
+the frames it leased. The frame and pointer paths subscribe again by
+themselves. Input and clipboard connect only when a session starts: their
+workers stop on the failure, and nothing connects them again until the
+next session. Input falls back to SPICE, and where the SPICE mouse does
+not work, the mouse stays dead while the picture comes back.
+
+While the session is valid, the main loop now reconnects a channel the
+transport reports lost, the way session start connects it. A loss gets a
+try at once. While losses continue, each try waits twice as long as the
+last, from 1 s up to 64 s, and stays at 64 s; 64 s with nothing lost
+starts over. A channel whose try fails stays due until a try succeeds or
+the session ends.
+
+- rejoin.c, rejoin.h (new): the schedule, pure, with the time passed in.
+- transport.h: an optional lostChannels operation and its two flags.
+- input.c, input.h, clipboard.c, clipboard.h: lgmpInput_failed and
+  lgmpClipboard_failed say that a channel failed after a connect and was
+  not disconnected since.
+- lgmp.c: lgmp_lostChannels reports them while connected. getInputOps and
+  getClipboardOps disconnect a failed channel before they connect it,
+  since connect refuses while the stopped worker remains.
+- main.c: rejoinLostChannels runs in the session loop. For each channel
+  rejoin_due names, it drops the binding, queries the operations again and
+  sets the binding, as session start does, and tells rejoin_done which
+  came back NULL. It logs one line per try, and one more when a try
+  fails. Each session starts the schedule over.
+- CMakeLists.txt: builds rejoin.c.
+- rejoin_test.c, tests/CMakeLists.txt: the schedule's cases (a try at
+  once, the waits up to and at 64 s, what resets them, a failed try that
+  stays due, a new session).
+- lgmp_input_test.c, tests/CMakeLists.txt: the rejoin case subscribes the
+  client to a second queue it never drains, checks that the host's timeout
+  fails the input channel, then that a disconnect and a connect bring it
+  back on the same session and a key press reaches the host.
+
+Two log lines are added. No message is added and no message's format
+changes.
+
+From Lanai, https://github.com/jzetterman/lanai
+Copyright (C) 2026 John Zetterman
+SPDX-License-Identifier: GPL-2.0-or-later
+
+diff -Naur lg-pristine/client/CMakeLists.txt lg-working/client/CMakeLists.txt
+--- lg-pristine/client/CMakeLists.txt	2026-11-28 19:37:43.519488103 -0500
++++ lg-working/client/CMakeLists.txt	2026-11-28 19:37:43.521236513 -0500
+@@ -172,6 +172,7 @@
+   src/main.c
+   src/core.c
+   src/resize.c
++  src/rejoin.c
+   src/app.c
+   src/message.c
+   src/config.c
+diff -Naur lg-pristine/client/include/interface/transport.h lg-working/client/include/interface/transport.h
+--- lg-pristine/client/include/interface/transport.h	2026-11-28 19:37:43.523488082 -0500
++++ lg-working/client/include/interface/transport.h	2026-11-28 19:37:43.524912151 -0500
+@@ -591,9 +591,19 @@
+       const LG_TransportControl * control, LG_TransportControlToken * token);
+   LG_TransportStatus (*controlStatus)(LG_Transport * transport,
+       LG_TransportControlToken token);
++
++  /* Optional. Called on the main thread while the session is valid. Returns
++   * the LG_TRANSPORT_LOST_* channels that failed on their own (for example
++   * when the host timed the client out) while the session stayed valid.
++   * Dropping such a channel and querying its operations again reconnects
++   * it. */
++  unsigned (*lostChannels)(LG_Transport * transport);
+ }
+ LG_TransportOps;
+ 
++#define LG_TRANSPORT_LOST_INPUT     (1U << 0)
++#define LG_TRANSPORT_LOST_CLIPBOARD (1U << 1)
++
+ typedef struct LG_TransportInstance
+ {
+   LG_Transport          * handle;
+diff -Naur lg-pristine/client/src/main.c lg-working/client/src/main.c
+--- lg-pristine/client/src/main.c	2026-11-28 19:37:43.526488067 -0500
++++ lg-working/client/src/main.c	2026-11-28 19:37:43.528532044 -0500
+@@ -56,6 +56,7 @@
+ 
+ #include "message.h"
+ #include "core.h"
++#include "rejoin.h"
+ #include "app.h"
+ #include "audio.h"
+ #include "keybind.h"
+@@ -2913,6 +2914,61 @@
+   recoveryCloseMessage(prompt);
+ }
+ 
++/* Lanai: the host drops a client from every queue when it misses one
++ * queue's deadline, as when a stalled render thread holds frames. Video
++ * rejoins by itself; input and clipboard connect only at session start, so
++ * without this they stay on SPICE until the next session. While the
++ * session is valid, reconnect the channels the transport reports lost, on
++ * rejoin.h's schedule: drop the binding and query the operations again, as
++ * session start does. */
++static RejoinState l_rejoin;
++
++static void rejoinLostChannels(void)
++{
++  const unsigned lost = g_state.transport.ops->lostChannels ?
++    g_state.transport.ops->lostChannels(g_state.transport.handle) : 0;
++  const unsigned due = rejoin_due(&l_rejoin, microtime(), lost);
++  if (!due)
++    return;
++
++  DEBUG_INFO("The host dropped LGMP %s; reconnecting",
++      due == (LG_TRANSPORT_LOST_INPUT | LG_TRANSPORT_LOST_CLIPBOARD) ?
++        "input and clipboard" :
++      due & LG_TRANSPORT_LOST_INPUT ? "input" : "clipboard");
++
++  unsigned failed = 0;
++  if (due & LG_TRANSPORT_LOST_INPUT)
++  {
++    lgInput_dropTransport();
++    void              * opaque = NULL;
++    const LG_InputOps * ops    = g_state.transport.ops->getInputOps ?
++      g_state.transport.ops->getInputOps(
++          g_state.transport.handle, &opaque) : NULL;
++    lgInput_setTransport(ops, opaque);
++    if (!ops)
++      failed |= LG_TRANSPORT_LOST_INPUT;
++  }
++
++  if (due & LG_TRANSPORT_LOST_CLIPBOARD)
++  {
++    clipboard_dropTransport();
++    void                  * opaque = NULL;
++    const LG_ClipboardOps * ops    = g_state.transport.ops->getClipboardOps ?
++      g_state.transport.ops->getClipboardOps(
++          g_state.transport.handle, &opaque) : NULL;
++    clipboard_setTransport(ops, opaque);
++    if (!ops)
++      failed |= LG_TRANSPORT_LOST_CLIPBOARD;
++  }
++
++  if (failed)
++    DEBUG_WARN("Could not reconnect LGMP %s; will try again",
++        failed == (LG_TRANSPORT_LOST_INPUT | LG_TRANSPORT_LOST_CLIPBOARD) ?
++          "input and clipboard" :
++        failed & LG_TRANSPORT_LOST_INPUT ? "input" : "clipboard");
++  rejoin_done(&l_rejoin, failed);
++}
++
+ static int recoveryExit(struct RecoveryPrompt * prompt, int result)
+ {
+   recoveryClose(prompt);
+@@ -4093,6 +4149,7 @@
+           g_state.transport.handle, &clipboardOpaque) : NULL;
+   clipboard_setTransport(clipboardOps, clipboardOpaque);
+ 
++  rejoin_reset(&l_rejoin);
+   DEBUG_INFO("Starting session");
+   atomic_store_explicit(
+       &g_state.lgHostConnected, true, memory_order_release);
+@@ -4133,6 +4190,7 @@
+       break;
+     }
+     lgMessage_process();
++    rejoinLostChannels();
+     frameScheduler_update();
+     core_resizeUpdate();
+     g_state.ds->wait(100);
+diff -Naur lg-pristine/client/src/rejoin.c lg-working/client/src/rejoin.c
+--- lg-pristine/client/src/rejoin.c	1969-12-31 19:00:00.000000000 -0500
++++ lg-working/client/src/rejoin.c	2026-11-28 19:37:43.555140256 -0500
+@@ -0,0 +1,58 @@
++/**
++ * Looking Glass
++ * Copyright (C) 2026 John Zetterman
++ * https://looking-glass.io
++ *
++ * This program is free software; you can redistribute it and/or modify it
++ * under the terms of the GNU General Public License as published by the Free
++ * Software Foundation; either version 2 of the License, or (at your option)
++ * any later version.
++ *
++ * This program is distributed in the hope that it will be useful, but WITHOUT
++ * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
++ * FITNESS FOR A PARTICULAR PURPOSE. See the GNU General Public License for
++ * more details.
++ *
++ * You should have received a copy of the GNU General Public License along
++ * with this program; if not, write to the Free Software Foundation, Inc., 59
++ * Temple Place, Suite 330, Boston, MA 02111-1307 USA
++ */
++
++#include "rejoin.h"
++
++#include <string.h>
++
++void rejoin_reset(RejoinState * state)
++{
++  memset(state, 0, sizeof(*state));
++}
++
++unsigned rejoin_due(RejoinState * state, uint64_t now, unsigned lost)
++{
++  lost |= state->pending;
++  if (!lost)
++  {
++    if (!state->healthy)
++      state->healthy = now;
++    else if (state->delay && now - state->healthy >= REJOIN_HEALTHY_US)
++      state->delay = 0;
++    return 0;
++  }
++
++  state->healthy = 0;
++  if (state->delay && now < state->next)
++    return 0;
++
++  if (!state->delay)
++    state->delay = REJOIN_FIRST_US;
++  else if (state->delay < REJOIN_MAX_US)
++    state->delay = state->delay * 2 < REJOIN_MAX_US ?
++      state->delay * 2 : REJOIN_MAX_US;
++  state->next = now + state->delay;
++  return lost;
++}
++
++void rejoin_done(RejoinState * state, unsigned failed)
++{
++  state->pending = failed;
++}
+diff -Naur lg-pristine/client/src/rejoin.h lg-working/client/src/rejoin.h
+--- lg-pristine/client/src/rejoin.h	1969-12-31 19:00:00.000000000 -0500
++++ lg-working/client/src/rejoin.h	2026-11-28 19:37:43.557387946 -0500
+@@ -0,0 +1,62 @@
++/**
++ * Looking Glass
++ * Copyright (C) 2026 John Zetterman
++ * https://looking-glass.io
++ *
++ * This program is free software; you can redistribute it and/or modify it
++ * under the terms of the GNU General Public License as published by the Free
++ * Software Foundation; either version 2 of the License, or (at your option)
++ * any later version.
++ *
++ * This program is distributed in the hope that it will be useful, but WITHOUT
++ * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
++ * FITNESS FOR A PARTICULAR PURPOSE. See the GNU General Public License for
++ * more details.
++ *
++ * You should have received a copy of the GNU General Public License along
++ * with this program; if not, write to the Free Software Foundation, Inc., 59
++ * Temple Place, Suite 330, Boston, MA 02111-1307 USA
++ */
++
++#ifndef _H_LG_REJOIN_
++#define _H_LG_REJOIN_
++
++#include <stdint.h>
++
++/* Decides when to reconnect transport channels (input, clipboard) that the
++ * host dropped while the session stayed valid. Pure: the caller owns the
++ * clock and the transport, and passes the time in microseconds and the
++ * channels as LG_TRANSPORT_LOST_* bits. Every call must come from one thread.
++ *
++ * A loss gets a try at once. A channel whose try failed (its operations came
++ * back NULL) stays pending until a try succeeds or the session ends, even
++ * though the transport no longer reports it lost. While losses continue, each
++ * try waits twice as long as the last, from REJOIN_FIRST_US up to
++ * REJOIN_MAX_US, and stays at the maximum. Only REJOIN_HEALTHY_US with nothing
++ * lost or pending starts the waits over. */
++
++#define REJOIN_FIRST_US   UINT64_C(1000000)
++#define REJOIN_MAX_US     UINT64_C(64000000)
++#define REJOIN_HEALTHY_US UINT64_C(64000000)
++
++typedef struct RejoinState
++{
++  unsigned pending;   // channels whose last try failed
++  uint64_t delay;     // the wait after the last try; 0 before any try
++  uint64_t next;      // no try before this time
++  uint64_t healthy;   // when nothing was last seen lost; 0 while lost
++}
++RejoinState;
++
++/* Starts a session: nothing pending, no wait. */
++void rejoin_reset(RejoinState * state);
++
++/* Called on every pass of the session loop with the channels the transport
++ * reports lost. Returns the channels to reconnect now, or 0. */
++unsigned rejoin_due(RejoinState * state, uint64_t now, unsigned lost);
++
++/* Called after the reconnects that rejoin_due asked for, with the channels
++ * whose operations came back NULL. */
++void rejoin_done(RejoinState * state, unsigned failed);
++
++#endif
+diff -Naur lg-pristine/client/tests/CMakeLists.txt lg-working/client/tests/CMakeLists.txt
+--- lg-pristine/client/tests/CMakeLists.txt	2026-11-28 19:37:43.530488047 -0500
++++ lg-working/client/tests/CMakeLists.txt	2026-11-28 19:37:43.531935623 -0500
+@@ -93,6 +93,7 @@
+   restart
+   pressure
+   idle
++  rejoin
+ )
+ foreach(name IN LISTS LGMP_INPUT_CASES)
+   add_test(NAME lgmp-input-${name}
+@@ -757,6 +758,29 @@
+     TIMEOUT 10
+   )
+ endforeach()
++
++add_executable(rejoin-tests
++  rejoin_test.c
++  ../src/rejoin.c
++)
++target_include_directories(rejoin-tests PRIVATE
++  "${CMAKE_CURRENT_SOURCE_DIR}/../src"
++)
++set(REJOIN_CASES
++  at-once
++  backoff
++  healthy
++  failed-try
++  reset
++)
++foreach(name IN LISTS REJOIN_CASES)
++  add_test(NAME rejoin-${name}
++    COMMAND rejoin-tests ${name}
++  )
++  set_tests_properties(rejoin-${name} PROPERTIES
++    TIMEOUT 10
++  )
++endforeach()
+ 
+ add_executable(resize-tests
+   resize_test.c
+diff -Naur lg-pristine/client/tests/lgmp_input_test.c lg-working/client/tests/lgmp_input_test.c
+--- lg-pristine/client/tests/lgmp_input_test.c	2026-11-28 19:37:43.533488032 -0500
++++ lg-working/client/tests/lgmp_input_test.c	2026-11-28 19:37:43.535302974 -0500
+@@ -58,6 +58,7 @@
+   void                    * memory;
+   PLGMPHost                 host;
+   PLGMPHostQueue            queue;
++  PLGMPHostQueue            stallQueue;
+   PLGMPClient               client;
+   PLGMPHostStream           streams[KVMFR_INPUT_STREAM_ENDPOINT_COUNT];
+   KVMFRStreamDescriptor     streamDescriptors[
+@@ -447,6 +448,51 @@
+   return true;
+ }
+ 
++/* The host times the client out on another queue, which drops it from
++ * every queue, input included. The channel reports failed until it is
++ * disconnected, and a new connect brings it back on the same session. */
++static bool testRejoin(TestState * state)
++{
++  CHECK(postAvailable(state, 40));
++  CHECK(!lgmpInput_failed(state->input));
++
++  PLGMPClientQueue stall = NULL;
++  CHECK(lgmpClientSubscribe(state->client, LGMP_Q_FRAME, &stall) == LGMP_OK);
++  PLGMPMemory frame;
++  CHECK(lgmpHostMemAlloc(state->host, 64, &frame) == LGMP_OK);
++  CHECK(state->statusCount < TEST_MAX_STATUSES);
++  state->statuses[state->statusCount++] = frame;
++  CHECK(lgmpHostQueuePost(state->stallQueue, 1, frame) == LGMP_OK);
++
++  bool failed = false;
++  for (unsigned i = 0; i < TEST_QUEUE_TIMEOUT + TEST_WAIT_MS && !failed; ++i)
++  {
++    CHECK(hostProcess(state));
++    failed = lgmpInput_failed(state->input);
++    usleep(1000);
++  }
++  CHECK(failed);
++  CHECK(!atomic_load(&state->status.available));
++  CHECK(!state->ops->keyDown(state->input, KEY_A));
++  lgmpClientUnsubscribe(&stall);
++
++  lgmpInput_disconnect(state->input);
++  CHECK(!lgmpInput_failed(state->input));
++  CHECK(lgmpInput_connect(state->input, state->clientID));
++  CHECK(!lgmpInput_failed(state->input));
++  CHECK(postAvailable(state, 41));
++
++  KVMFRInputMessage claim;
++  KVMFRInputMessage keyboard;
++  CHECK(state->ops->keyDown(state->input, KEY_A));
++  CHECK(expectType(state, KVMFR_INPUT_MESSAGE_CLAIM, &claim));
++  CHECK(expectType(state, KVMFR_INPUT_MESSAGE_KEYBOARD, &keyboard));
++  CHECK(keyboardHas(&keyboard, 4));
++  CHECK(postOwner(state, 41, state->clientID, claim.generation));
++  CHECK(resetAndRelease(state, claim.generation));
++  return true;
++}
++
+ static bool testPressure(TestState * state)
+ {
+   CHECK(postAvailable(state, 40));
+@@ -552,6 +598,16 @@
+     .subTimeout  = TEST_QUEUE_TIMEOUT,
+   };
+   CHECK(lgmpHostQueueNew(state->host, config, &state->queue) == LGMP_OK);
++  /* A second queue that the rejoin case subscribes to and never drains,
++   * so the host times the client out, as a stalled frame thread does. */
++  const struct LGMPQueueConfig stallConfig =
++  {
++    .queueID     = LGMP_Q_FRAME,
++    .numMessages = LGMP_Q_FRAME_LEN,
++    .subTimeout  = TEST_QUEUE_TIMEOUT,
++  };
++  CHECK(lgmpHostQueueNew(state->host, stallConfig, &state->stallQueue) ==
++      LGMP_OK);
+   CHECK(lgmpClientInit(state->memory, TEST_SHM_SIZE, &state->client) ==
+       LGMP_OK);
+ 
+@@ -715,13 +771,14 @@
+   { "restart" , testRestart  },
+   { "pressure", testPressure },
+   { "idle"    , testIdle     },
++  { "rejoin"  , testRejoin   },
+ };
+ 
+ int main(int argc, char * argv[])
+ {
+   if (argc != 2)
+   {
+-    fprintf(stderr, "usage: %s <claim|blocked|restart|pressure|idle>\n",
++    fprintf(stderr, "usage: %s <claim|blocked|restart|pressure|idle|rejoin>\n",
+         argv[0]);
+     return 2;
+   }
+diff -Naur lg-pristine/client/tests/rejoin_test.c lg-working/client/tests/rejoin_test.c
+--- lg-pristine/client/tests/rejoin_test.c	1969-12-31 19:00:00.000000000 -0500
++++ lg-working/client/tests/rejoin_test.c	2026-11-28 19:37:43.559625045 -0500
+@@ -0,0 +1,176 @@
++/**
++ * Looking Glass
++ * Copyright (C) 2026 John Zetterman
++ * https://looking-glass.io
++ *
++ * This program is free software; you can redistribute it and/or modify it
++ * under the terms of the GNU General Public License as published by the Free
++ * Software Foundation; either version 2 of the License, or (at your option)
++ * any later version.
++ *
++ * This program is distributed in the hope that it will be useful, but WITHOUT
++ * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
++ * FITNESS FOR A PARTICULAR PURPOSE. See the GNU General Public License for
++ * more details.
++ *
++ * You should have received a copy of the GNU General Public License along
++ * with this program; if not, write to the Free Software Foundation, Inc., 59
++ * Temple Place, Suite 330, Boston, MA 02111-1307 USA
++ */
++
++#include "rejoin.h"
++
++#include <stdbool.h>
++#include <stdint.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++
++#define CHECK(x) \
++  do \
++  { \
++    if (!(x)) \
++    { \
++      fprintf(stderr, "check failed at %s:%d: %s\n", __FILE__, __LINE__, #x); \
++      exit(EXIT_FAILURE); \
++    } \
++  } \
++  while (0)
++
++#define SEC(x)  ((uint64_t)(x) * UINT64_C(1000000))
++#define MS(x)   ((uint64_t)(x) * UINT64_C(1000))
++#define POLL_US MS(100)
++#define T0      SEC(1000)
++#define INPUT     1U
++#define CLIPBOARD 2U
++
++/* Runs the session loop from `from` to `to` (exclusive) with `lost` on every
++ * pass and every try succeeding. Records the time of each try. */
++static unsigned run(RejoinState * state, uint64_t from, uint64_t to,
++    unsigned lost, uint64_t * tries, unsigned max)
++{
++  unsigned count = 0;
++  for (uint64_t now = from; now < to; now += POLL_US)
++    if (rejoin_due(state, now, lost))
++    {
++      CHECK(count < max);
++      tries[count++] = now;
++      rejoin_done(state, 0);
++    }
++  return count;
++}
++
++// A loss gets a try on the same pass, and a healthy loop none.
++static void testAtOnce(void)
++{
++  RejoinState s;
++  rejoin_reset(&s);
++  CHECK(rejoin_due(&s, T0, 0) == 0);
++  CHECK(rejoin_due(&s, T0 + POLL_US, INPUT | CLIPBOARD) ==
++      (INPUT | CLIPBOARD));
++  rejoin_done(&s, 0);
++  CHECK(rejoin_due(&s, T0 + 2 * POLL_US, 0) == 0);
++}
++
++// A loss that never ends: waits of 1, 2, 4 ... 64 s, then 64 s for good.
++static void testBackoff(void)
++{
++  RejoinState s;
++  rejoin_reset(&s);
++  uint64_t tries[32];
++  const unsigned n = run(&s, T0, T0 + SEC(400), INPUT, tries, 32);
++  const unsigned want[] = { 0, 1, 3, 7, 15, 31, 63, 127, 191, 255, 319, 383 };
++  CHECK(n == sizeof(want) / sizeof(want[0]));
++  for (unsigned i = 0; i < n; ++i)
++    CHECK(tries[i] == T0 + SEC(want[i]));
++}
++
++// 64 s with nothing lost starts the waits over; less does not.
++static void testHealthy(void)
++{
++  RejoinState s;
++  rejoin_reset(&s);
++  uint64_t tries[32];
++  CHECK(run(&s, T0, T0 + SEC(8), INPUT, tries, 32) == 4); // 0, 1, 3, 7: next wait 8 s
++
++  // Healthy for 30 s, then lost again: a try at once, then a 16 s wait,
++  // not 1 s.
++  CHECK(run(&s, T0 + SEC(8), T0 + SEC(38), 0, tries, 32) == 0);
++  CHECK(run(&s, T0 + SEC(38), T0 + SEC(60), INPUT, tries, 32) == 2);
++  CHECK(tries[0] == T0 + SEC(38) && tries[1] == T0 + SEC(38 + 16));
++
++  // Healthy for 64 s, then lost again: tries at once and after 1 s.
++  CHECK(run(&s, T0 + SEC(60), T0 + SEC(125), 0, tries, 32) == 0);
++  CHECK(run(&s, T0 + SEC(125), T0 + SEC(127), INPUT, tries, 32) == 2);
++  CHECK(tries[0] == T0 + SEC(125) && tries[1] == T0 + SEC(126));
++}
++
++// A try whose operations came back NULL stays due, though the transport no
++// longer reports the channel lost, until a try succeeds.
++static void testFailedTry(void)
++{
++  RejoinState s;
++  rejoin_reset(&s);
++  CHECK(rejoin_due(&s, T0, CLIPBOARD) == CLIPBOARD);
++  rejoin_done(&s, CLIPBOARD);
++
++  // The transport now reports nothing: the channel has no worker left.
++  CHECK(rejoin_due(&s, T0 + MS(500), 0) == 0);           // waiting 1 s
++  CHECK(rejoin_due(&s, T0 + SEC(1), 0) == CLIPBOARD);
++  rejoin_done(&s, CLIPBOARD);
++  CHECK(rejoin_due(&s, T0 + SEC(2), INPUT) == 0);         // waiting 2 s
++  CHECK(rejoin_due(&s, T0 + SEC(3), INPUT) == (INPUT | CLIPBOARD));
++  rejoin_done(&s, 0);
++  CHECK(rejoin_due(&s, T0 + SEC(10), 0) == 0);
++}
++
++// A new session drops what is pending and the wait.
++static void testReset(void)
++{
++  RejoinState s;
++  rejoin_reset(&s);
++  uint64_t tries[32];
++  CHECK(run(&s, T0, T0 + SEC(100), INPUT, tries, 32) == 7);
++  CHECK(rejoin_due(&s, T0 + SEC(100), INPUT) == 0);
++  rejoin_done(&s, INPUT);
++  rejoin_reset(&s);
++  CHECK(rejoin_due(&s, T0 + SEC(100), 0) == 0);
++  CHECK(rejoin_due(&s, T0 + SEC(101), INPUT) == INPUT);
++}
++
++static const struct
++{
++  const char * name;
++  void (*run)(void);
++}
++tests[] =
++{
++  { "at-once"   , testAtOnce    },
++  { "backoff"   , testBackoff   },
++  { "healthy"   , testHealthy   },
++  { "failed-try", testFailedTry },
++  { "reset"     , testReset     },
++};
++
++int main(int argc, char * argv[])
++{
++  if (argc == 2 && strcmp(argv[1], "--list") == 0)
++  {
++    for (unsigned i = 0; i < sizeof(tests) / sizeof(tests[0]); ++i)
++      printf("%s\n", tests[i].name);
++    return 0;
++  }
++  if (argc != 2)
++  {
++    fprintf(stderr, "usage: %s <case>|--list\n", argv[0]);
++    return 2;
++  }
++  for (unsigned i = 0; i < sizeof(tests) / sizeof(tests[0]); ++i)
++    if (strcmp(argv[1], tests[i].name) == 0)
++    {
++      tests[i].run();
++      return 0;
++    }
++  fprintf(stderr, "unknown test case: %s\n", argv[1]);
++  return 2;
++}
+diff -Naur lg-pristine/client/transports/LGMP/clipboard.c lg-working/client/transports/LGMP/clipboard.c
+--- lg-pristine/client/transports/LGMP/clipboard.c	2026-11-28 19:37:43.537488011 -0500
++++ lg-working/client/transports/LGMP/clipboard.c	2026-11-28 19:37:43.538734615 -0500
+@@ -2447,6 +2447,17 @@
+   DEBUG_WARN("Timed out waiting for LGMP clipboard release");
+ }
+ 
++bool lgmpClipboard_failed(LGMPClipboard * clipboard)
++{
++  if (!clipboard)
++    return false;
++
++  LG_LOCK(clipboard->lock);
++  const bool failed = clipboard->thread && !clipboard->connected;
++  LG_UNLOCK(clipboard->lock);
++  return failed;
++}
++
+ void lgmpClipboard_disconnect(LGMPClipboard * clipboard)
+ {
+   if (!clipboard)
+diff -Naur lg-pristine/client/transports/LGMP/clipboard.h lg-working/client/transports/LGMP/clipboard.h
+--- lg-pristine/client/transports/LGMP/clipboard.h	2026-11-28 19:37:43.540487996 -0500
++++ lg-working/client/transports/LGMP/clipboard.h	2026-11-28 19:37:43.541855005 -0500
+@@ -35,6 +35,10 @@
+ 
+ bool lgmpClipboard_connect(LGMPClipboard * clipboard, uint32_t clientID);
+ void lgmpClipboard_disconnect(LGMPClipboard * clipboard);
++/* True when the clipboard channel failed after a connect and has not been
++ * disconnected since: its worker stopped and only a disconnect and a new
++ * connect bring it back. */
++bool lgmpClipboard_failed(LGMPClipboard * clipboard);
+ 
+ const LG_ClipboardOps * lgmpClipboard_getOps(void);
+ 
+diff -Naur lg-pristine/client/transports/LGMP/input.c lg-working/client/transports/LGMP/input.c
+--- lg-pristine/client/transports/LGMP/input.c	2026-11-28 19:37:43.543487980 -0500
++++ lg-working/client/transports/LGMP/input.c	2026-11-28 19:37:43.545426919 -0500
+@@ -1569,6 +1569,17 @@
+   return false;
+ }
+ 
++bool lgmpInput_failed(LGMPInput * input)
++{
++  if (!input)
++    return false;
++
++  LG_LOCK(input->lock);
++  const bool failed = input->thread && !input->connected;
++  LG_UNLOCK(input->lock);
++  return failed;
++}
++
+ void lgmpInput_disconnect(LGMPInput * input)
+ {
+   if (!input)
+diff -Naur lg-pristine/client/transports/LGMP/input.h lg-working/client/transports/LGMP/input.h
+--- lg-pristine/client/transports/LGMP/input.h	2026-11-28 19:37:43.547487960 -0500
++++ lg-working/client/transports/LGMP/input.h	2026-11-28 19:37:43.548661762 -0500
+@@ -35,6 +35,10 @@
+ 
+ bool lgmpInput_connect(LGMPInput * input, uint32_t clientID);
+ void lgmpInput_disconnect(LGMPInput * input);
++/* True when the input channel failed after a connect and has not been
++ * disconnected since: its worker stopped and only a disconnect and a new
++ * connect bring it back. */
++bool lgmpInput_failed(LGMPInput * input);
+ 
+ const LG_InputOps * lgmpInput_getOps(void);
+ 
+diff -Naur lg-pristine/client/transports/LGMP/lgmp.c lg-working/client/transports/LGMP/lgmp.c
+--- lg-pristine/client/transports/LGMP/lgmp.c	2026-11-28 19:37:43.550487945 -0500
++++ lg-working/client/transports/LGMP/lgmp.c	2026-11-28 19:37:43.552199061 -0500
+@@ -2601,8 +2601,14 @@
+ {
+   *opaque = NULL;
+   if (!atomic_load_explicit(&this->connected, memory_order_acquire) ||
+-      !atomic_load_explicit(&this->inputSupported, memory_order_acquire) ||
+-      !lgmpInput_connect(this->input, this->clientID))
++      !atomic_load_explicit(&this->inputSupported, memory_order_acquire))
++    return NULL;
++
++  /* A channel the host dropped keeps its stopped worker until a
++   * disconnect, and connect refuses while it does. */
++  if (lgmpInput_failed(this->input))
++    lgmpInput_disconnect(this->input);
++  if (!lgmpInput_connect(this->input, this->clientID))
+     return NULL;
+ 
+   *opaque = this->input;
+@@ -2615,14 +2621,33 @@
+   *opaque = NULL;
+   if (!atomic_load_explicit(&this->connected, memory_order_acquire) ||
+       !atomic_load_explicit(
+-          &this->clipboardSupported, memory_order_acquire) ||
+-      !lgmpClipboard_connect(this->clipboard, this->clientID))
++          &this->clipboardSupported, memory_order_acquire))
++    return NULL;
++
++  if (lgmpClipboard_failed(this->clipboard))
++    lgmpClipboard_disconnect(this->clipboard);
++  if (!lgmpClipboard_connect(this->clipboard, this->clientID))
+     return NULL;
+ 
+   *opaque = this->clipboard;
+   return lgmpClipboard_getOps();
+ }
+ 
++static unsigned lgmp_lostChannels(LG_Transport * this)
++{
++  if (!atomic_load_explicit(&this->connected, memory_order_acquire))
++    return 0;
++
++  unsigned lost = 0;
++  if (atomic_load_explicit(&this->inputSupported, memory_order_acquire) &&
++      lgmpInput_failed(this->input))
++    lost |= LG_TRANSPORT_LOST_INPUT;
++  if (atomic_load_explicit(&this->clipboardSupported, memory_order_acquire) &&
++      lgmpClipboard_failed(this->clipboard))
++    lost |= LG_TRANSPORT_LOST_CLIPBOARD;
++  return lost;
++}
++
+ static void lgmp_probeVideoStatus(LG_Transport * this)
+ {
+   bool frameAvailable   = false;
+@@ -2771,4 +2796,5 @@
+   .requestRecovery  = lgmp_requestRecovery,
+   .sendControl      = lgmp_sendControl,
+   .controlStatus    = lgmp_controlStatus,
++  .lostChannels     = lgmp_lostChannels,
+ };

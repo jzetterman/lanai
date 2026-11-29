@@ -1743,6 +1743,29 @@ each sample. The full results are in docs/plugin/resize-hang/plan.md
   every boot hanging while Windows' hypervisor was on. Without VGA, the copy
   boots with the hypervisor on.
 
+## Mouse after a stall (2026-11-28, EST)
+
+On the resize-hang copy VM, with its window hidden on workspace 9 and a console
+printing nonstop in Windows (docs/plugin/client-stall/plan.md). Evidence in
+`~/lanai-proofs/client-stall/`.
+
+- No stall came: 96 minutes hidden with the picture changing, then 10 switches by
+  John to and from workspace 9. The render thread stayed in its normal wait and no
+  queue showed the client bad. The stall's trigger is still unknown.
+- With the daily client (patches 0001-0005), stopping the client for 3 s reproduced
+  the daily symptom: `LGMP_ERR_QUEUE_TIMEOUT` for input and clipboard,
+  `Using Input: SPICE`, a new `Format:` line, and 20 s later input still on SPICE
+  with both queues bad. John: the mouse over the window was dead while the picture
+  was live.
+- With patch 0006, the same stop logged `The host dropped LGMP input and clipboard;
+  reconnecting`, then `Using Input: LGMP` 10 ms later and `Using Clipboard: LGMP`
+  41 ms later. The build after review logged both 10 ms later.
+- John checked the reviewed build after its pause test: the mouse over the window
+  worked.
+- With patch 0006, stopping only the frame thread for 12 s: the host dropped the
+  client after about 1 s, input and clipboard reconnected 28 ms later and stayed up
+  through the stall, and the picture rejoined when the thread went on.
+
 ## After the proofs
 
 Keep `$S/lanai-proof` until every result is recorded. It shares its blocks with
