@@ -2015,11 +2015,13 @@ ended_log() {
 printf "%s\n" "$@" >"$T/systemd-run.args"'
   unit_is lanai-client.service deactivating
   (sleep 0.5 && unit_is lanai-client.service inactive) &
+  local stopped=$!
   lanai_run open
   assert_success
   assert_equal "$(field message)" "The Windows window is opening."
   assert [ -e "$T/systemd-run.args" ]
-  wait
+  # Only this job: under BATS_TEST_TIMEOUT, bats has a background job too.
+  wait "$stopped"
   # A unit that is still stopping after the wait: no start is tried.
   rm "$T/systemd-run.args"
   unit_is lanai-client.service deactivating
