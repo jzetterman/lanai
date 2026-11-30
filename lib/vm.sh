@@ -1170,8 +1170,10 @@ vm_exec() {
   done
   # Setup's step 6 counts its limits from this start and keeps no marker
   # from an earlier run, and the scale feed's window monitor, last line and
-  # display recovery belong to one run.
-  rm -f -- "$run/ivshmem" "$run/scale-monitor" "$run/scale-line" "$run/display-recovery.json"
+  # display recovery belong to one run. So does the reason the last window
+  # closed (client_ended).
+  rm -f -- "$run/ivshmem" "$run/scale-monitor" "$run/scale-line" "$run/display-recovery.json" \
+    "$run/client-end"
   step6_start "$run" || {
     echo "lanai: cannot record setup's time limits in $run" >&2
     return 1

@@ -492,6 +492,38 @@ assert_both_refuse() {
   assert_output --partial "without a network"
 }
 
+@test "lanai start: with less memory available than Windows is set to use, it starts and warns" {
+  ready
+  # Windows is set to 8 GiB; 8 GiB less one kB is too little.
+  printf 'MemTotal: 33554432 kB\nMemAvailable:    8388607 kB\n' >"$LANAI_PROC/meminfo"
+  lanai_run start
+  assert_success
+  assert_equal "$(field state)" starting
+  assert_equal "$(field message)" "Windows is starting. Linux has only 7.9 GiB of memory available, and Windows is set to use 8 GiB, so Windows or Linux apps may slow down or close."
+  assert_equal "$(jq -c .memory_low <<<"$JSON")" '{"need_gib":8,"available_gib":"7.9"}'
+  run cat "$T/systemctl.calls"
+  assert_line "--user start lanai-vm.service"
+  # With no network too, the reply carries both warnings.
+  echo '[]' >"$T/route.json"
+  printf 'MemAvailable:    3145728 kB\n' >"$LANAI_PROC/meminfo"
+  lanai_run start
+  assert_success
+  assert_equal "$(field network)" false
+  assert_equal "$(jq -r .memory_low.available_gib <<<"$JSON")" 3.0
+  run field message
+  assert_output --partial "without a network"
+  assert_output --partial "only 3.0 GiB of memory available"
+  # Exactly 8 GiB is enough, and a file with no usable line warns of nothing.
+  echo '[{"dst":"default","gateway":"192.168.1.1","dev":"wlan0","flags":[]}]' >"$T/route.json"
+  for line in "MemAvailable:    8388608 kB" "MemAvailable: lots kB" "MemTotal: 1024 kB"; do
+    echo "$line" >"$LANAI_PROC/meminfo"
+    lanai_run start
+    assert_success
+    assert_equal "$(field message)" "Windows is starting."
+    assert_equal "$(field memory_low)" null
+  done
+}
+
 @test "lanai start: the runtime copy is reused for unchanged content and refreshed for a new version" {
   ready
   lanai_run start

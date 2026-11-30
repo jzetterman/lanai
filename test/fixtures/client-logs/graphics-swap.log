@@ -1,0 +1,11 @@
+00:00:00.000 [I]              main.c:4305 | main                           | Looking Glass (B7-826-236efcb1)
+00:00:00.216 [I]              main.c:2794 | tryRenderer                    | Using Renderer: EGL
+00:00:00.268 [I]               egl.c:1188 | egl_renderStartup              | Version : OpenGL ES 3.2 NVIDIA 615.78.08
+00:00:00.355 [I]              main.c:4017 | lg_run                         | Guest Information:
+00:00:00.355 [I]              main.c:4018 | lg_run                         | Version  : B7-826-g236efcb155
+00:00:00.355 [I]              main.c:4095 | lg_run                         | Starting session
+00:00:00.364 [I]              main.c:1569 | main_frameThread               | Format: FRAME_TYPE_BGRA 1416x2510 (1416x2510) stride:1472 pitch:5888 rotation:0 hdr:0 pq:0 sdrWhite:240 nits
+00:00:00.394 [I]                gl.c:162  | waylandClearHDRImageDesc       | HDR image description removed from surface
+00:00:00.395 [E]               egl.c:1796 | egl_render                     | Failed to swap EGL buffers (eglError: 0x3000)
+00:00:00.426 [I]             input.c:255  | updateActiveNL                 | Input is unavailable
+00:00:00.430 [I]                ps.c:460  | purespice_disconnectNow        | Disconnected

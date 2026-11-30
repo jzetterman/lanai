@@ -89,6 +89,9 @@ isolate_home() {
   # The desktop session's display and Hyprland instance, which a boot
   # reads; tests that need one set their own.
   unset WAYLAND_DISPLAY HYPRLAND_INSTANCE_SIGNATURE
+  # A test run started from a systemd unit carries that unit's run ID, which
+  # the client's start and stop hook read; tests that need one set their own.
+  unset INVOCATION_ID
   # The bar model's poll says it launches Lanai's own client update
   # (LanaiModel.qml); a test of an older bar model unsets it.
   export LANAI_AUTO_LAUNCHER=1
