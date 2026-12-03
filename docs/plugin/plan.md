@@ -160,7 +160,8 @@ use.
 | passt, `ivshmem-plain`, SPICE + `usb-redir`, `virtio-serial-pci` with the SPICE and QEMU guest agent ports, `vhost-user-fs-pci`, `-smbios type=11,value=lanai-scale=<step>` | allowed additions |
 | read-only vvfat USB; `-vga virtio -display gtk,window-close=off` only when `boot.json` asks for QEMU's window (phase 6 decides) | setup boot only |
 
-  No port forwards and no other listeners (req 25).
+  No other listeners, and no port forwards except the settings key `forward_tcp_ports`,
+  which adds one `tcp-ports=` to the passt line (req 25).
 
 ## dockur pre-boot writes (spec req 3)
 
@@ -424,7 +425,8 @@ Where the code differs from the text above, the code and this list win:
   zombie `MAINPID` as exited.
 - `vm_args` checks the template for container paths before the user's paths are
   filled in (a storage location may well contain `storage`), and also refuses passt's
-  `tcp-ports=`, `udp-ports=` and `param=`.
+  `tcp-ports=`, `udp-ports=` and `param=` anywhere but the passt line it builds itself
+  (`forward_tcp_ports`, req 25).
 - `guest-set-time` carries `@NOW_NS@`, which `qga_reply` fills with the host clock as
   the command goes out, after the sync. The resume retry stops after 60 s.
 - Snapshots record their source: a `SOURCE` file beside `COMPLETE` holds the storage

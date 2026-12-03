@@ -484,6 +484,20 @@ services bound only to host loopback. Host services on other addresses remain
 reachable. Booting without a host default route starts Windows without networking;
 it stays offline until the VM next starts.
 
+Nothing on the network can connect to Windows by default. To let other machines reach
+a TCP port in Windows, add the port to
+`${XDG_CONFIG_HOME:-$HOME/.config}/lanai/settings.json` and start the VM again:
+
+```json
+"forward_tcp_ports": [2222]
+```
+
+Each port, from 1024 to 65535, goes to the same port in Windows. It listens on all the
+host's IPv4 addresses, VPN and Tailscale included, so limit who can connect with the
+host's firewall. The Windows firewall must allow the port too. Windows does not start
+while another program on the host uses a listed port; the VM's log then says
+`Address already in use`.
+
 The four container-based Windows plugins show **stopped** while Lanai runs plain
 QEMU. Lanai uses its own name, L-in-a-monitor glyph and `Lanai,process=lanai` VM name.
 A container start then fails safely under the verified dockur behavior. Still,
