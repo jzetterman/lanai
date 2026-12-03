@@ -116,6 +116,22 @@ TIMEOUT_TAIL="Click Continue setup to check again. To install Lanai's parts in W
   assert_output "The display scale task in Windows did not start. If Windows is at its sign-in screen, or another user is signed in, sign in as the Windows user who ran setup. $TIMEOUT_TAIL If the task still does not start, see lanai-signin.log and lanai-scale.log in C:\\Program Files\\Lanai."
 }
 
+@test "panel words: a start with little memory names both amounts, and shows only numbers" {
+  local words="Windows started with less memory available than its setting: Linux has only 9.2 GiB available, and Windows is set to use 16 GiB. Windows or Linux apps may slow down or close. Close some apps, or lower Memory in Settings before the next start."
+  local network="Windows started without a network. Connect Linux to a network, then shut down and start Windows again."
+  run panel_words start '{"ok":true,"network":true,"memory_low":{"need_gib":16,"available_gib":"9.2"},"message":"UNTRUSTED"}'
+  assert_output "$words"
+  run panel_words start '{"ok":true,"network":false,"memory_low":{"need_gib":16,"available_gib":"9.2"}}'
+  assert_output "$network $words"
+  for low in '{"need_gib":"16 x","available_gib":"9.2"}' '{"need_gib":16,"available_gib":"9.2 x"}' \
+    '{"need_gib":16}' '"9.2"'; do
+    run panel_words start "{\"ok\":true,\"network\":true,\"memory_low\":$low}"
+    assert_output ""
+    run panel_words start "{\"ok\":true,\"network\":false,\"memory_low\":$low}"
+    assert_output "$network"
+  done
+}
+
 @test "panel words: an agents time-out names each part that did not answer, and only known parts" {
   run panel_words setup '{"ok":false,"step":"6","stop":"timeout","reason":"agents","parts":["the SPICE agent"]}'
   assert_output "In Windows, the SPICE agent did not answer. $TIMEOUT_TAIL"
@@ -1673,6 +1689,22 @@ assert_plan_agreement() {
   status_facts() { printf 'ActiveState=active\nLanaiClient=timeout\nLanaiDriverOld=old\nLanaiVersion=mismatch\nLanaiSetup=done\n'; }
   run cmd_panel
   assert_equal "$(jq -r .warning <<<"$output")" 'The Windows window did not open in time. Try Open window again.'
+}
+
+@test "panel: a window that closed on a graphics error shows the words, the reading and the failed layout" {
+  state "$CURRENT"
+  status_facts() { printf 'ActiveState=active\nLanaiQmp=running\nLanaiQga=open\nLanaiClient=graphics\nLanaiVideoMemory=11468 12282\nLanaiVersion=match\nLanaiSetup=done\n'; }
+  run cmd_panel
+  assert_equal "$(jq -r .warning <<<"$output")" "$(client_graphics_words 11468 12282)"
+  assert_equal "$(jq -r .layout <<<"$output")" failed
+  status_facts() { printf 'ActiveState=active\nLanaiQmp=running\nLanaiQga=open\nLanaiClient=graphics\nLanaiVersion=match\nLanaiSetup=done\n'; }
+  run cmd_panel
+  assert_equal "$(jq -r .warning <<<"$output")" "$(client_graphics_words)"
+  # Without the record, the same state is the daily view with no warning.
+  status_facts() { printf 'ActiveState=active\nLanaiQmp=running\nLanaiQga=open\nLanaiVersion=match\nLanaiSetup=done\n'; }
+  run cmd_panel
+  assert_equal "$(jq -r .warning <<<"$output")" ""
+  assert_equal "$(jq -r .layout <<<"$output")" daily
 }
 
 @test "panel: logs name the journal and omit an unavailable client path" {

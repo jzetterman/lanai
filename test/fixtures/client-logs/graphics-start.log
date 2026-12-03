@@ -1,0 +1,8 @@
+00:00:00.000 [I]              main.c:4305 | main                           | Looking Glass (B7-826-236efcb1)
+00:00:00.216 [I]              main.c:3720 | lg_run                         | Trying forced renderer
+00:00:00.216 [I]              main.c:2794 | tryRenderer                    | Using Renderer: EGL
+00:00:00.230 [I]               egl.c:1091 | egl_renderStartup              | EGL config: 8-bit (RGBA8)
+00:00:00.236 [I]               egl.c:1161 | egl_renderStartup              | Back buffer mode
+00:00:00.264 [E]               egl.c:1174 | egl_renderStartup              | Failed to query GL_EXTENSIONS
+00:00:00.264 [E]              main.c:910  | renderThread                   | EGL render failed to start
+00:00:00.300 [I]                ps.c:460  | purespice_disconnectNow        | Disconnected
