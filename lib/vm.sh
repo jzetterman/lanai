@@ -78,11 +78,13 @@ run_dir() {
 # read-only setup disk, and <window> true shows QEMU's own GTK window
 # instead of the headless display. Every input is checked before use, and
 # the result is scanned for listeners and container paths, failing closed.
-#   vm_args <storage> <mac> <memory-gib> <cores> <scale> <save> <gateway or ""> [<setup-media or ""> [<window true|false>]]
+#   vm_args <storage> <mac> <memory-gib> <cores> <scale> <save> <gateway or ""> [<setup-media or ""> [<window true|false> [<ports or "">]]]
 # An empty gateway (no default route) boots without passt's DNS forward.
+# <ports> is the comma list forward_tcp_ports prints: host TCP ports that
+# passt forwards to the same ports in Windows (spec 25).
 # <save> is the scale save number (spec 27), the scale task's baseline.
 vm_args() {
-  local storage=$1 mac=$2 mem=$3 cores=$4 scale=$5 save=$6 gw=$7 media=${8:-} window=${9:-false} run arg
+  local storage=$1 mac=$2 mem=$3 cores=$4 scale=$5 save=$6 gw=$7 media=${8:-} window=${9:-false} ports=${10:-} run arg netdev
   local -a out=()
   run=$(run_dir) || return 1
   if [[ $storage != /* || $storage == *[,$'\n']* ]]; then
@@ -121,6 +123,10 @@ vm_args() {
     echo "the window choice must be true or false: ${window@Q}"
     return 1
   fi
+  if [[ -n $ports && ! $ports =~ ^[0-9]{4,5}(,[0-9]{4,5})*$ ]]; then
+    echo "the forwarded ports must be a comma list of port numbers: ${ports@Q}"
+    return 1
+  fi
   if [[ $run == *[,$'\n']* ]]; then
     echo "the runtime folder must not contain a comma or a newline: ${run@Q}"
     return 1
@@ -141,8 +147,11 @@ vm_args() {
     out+=("${arg//@CORES@/"$cores"}")
   done <"$LANAI_ARGS_TEMPLATE"
 
+  netdev="passt,id=hostnet0,ipv6=off,map-host-loopback=none${gw:+,dns-forward=$gw}"
+  # One key; QEMU's option syntax doubles a comma inside a value.
+  [[ -z $ports ]] || netdev+=",tcp-ports=${ports//,/,,}"
   out+=(
-    -netdev "passt,id=hostnet0,ipv6=off,map-host-loopback=none${gw:+,dns-forward=$gw}"
+    -netdev "$netdev"
     -object "memory-backend-memfd,id=mem,size=${mem}G,share=on" -machine memory-backend=mem
     -object "memory-backend-file,id=ivshmem,share=on,mem-path=$run/ivshmem,size=128M"
     -device "ivshmem-plain,memdev=ivshmem"
@@ -179,12 +188,12 @@ vm_args() {
   # Fail closed (spec 25): no network listener, port forward (passt's
   # tcp-ports, udp-ports or raw param) or serial monitor. Options match only
   # at a boundary, so vmport=off is not port=. The only -netdev is Lanai's
-  # passt line.
+  # passt line, the one place the user's own forwards may appear.
   local listener='^-(vnc|gdb|s|incoming|nic|net|serial|monitor)$|(^|,)(tls-)?port=|(^|,)(vnc|websocket|tcp-ports|udp-ports|param)=|(^|[,=:])(tcp|telnet|udp):|hostfwd|mon:'
   local netdevs=0
   for arg in "${out[@]}"; do
     [[ $arg != -netdev ]] || netdevs=$((netdevs + 1))
-    if [[ $arg =~ $listener ]]; then
+    if [[ $arg != "$netdev" && $arg =~ $listener ]]; then
       echo "refusing a network listener or monitor in the VM's arguments: $arg"
       return 1
     fi
@@ -1036,6 +1045,20 @@ vm_settings() {
   printf '%s %s\n' "$mem" "$cores"
 }
 
+# Print settings.json's "forward_tcp_ports" as a comma list, or nothing when
+# the key or the file is absent. Fails on anything but a list of whole
+# numbers from 1024 (the VM runs as the user) to 65535.
+forward_tcp_ports() {
+  local f doc='{}'
+  f=$(settings_file)
+  [[ ! -L $f ]] || return 1
+  if [[ -e $f ]]; then doc=$(cat -- "$f") || return 1; fi
+  jq -er 'select(type == "object") |
+    (if has("forward_tcp_ports") then .forward_tcp_ports else [] end) |
+    select(type == "array" and all(.[]; type == "number" and . == floor and . >= 1024 and . <= 65535)) |
+    unique | map(floor | tostring) | join(",")' <<<"$doc" 2>/dev/null
+}
+
 # Preserve JSON types: only an absent key defaults to auto, never null or false.
 windows_scale_value() {
   jq -er --arg steps "$LANAI_SCALE_STEPS" '
@@ -1089,7 +1112,7 @@ default_gateway() {
 # before it starts the unit, so the user sees why; lanai-vm-exec runs it
 # again as the backstop.
 vm_plan() {
-  local problem storage mem="" cores="" mac=""
+  local problem storage mem="" cores="" mac="" ports
   # Repeated from preflight: a direct `systemctl --user start lanai-vm`
   # skips it, and must not boot a half-restored disk or share a replaced
   # ~/Windows.
@@ -1118,7 +1141,11 @@ vm_plan() {
     echo "Lanai cannot read $storage/windows.mac."
     return 1
   }
-  vm_args "$storage" "${mac//[[:space:]]/}" "$mem" "$cores" "$1" "$2" "$(default_gateway)" "$3" "${4:-false}"
+  ports=$(forward_tcp_ports) || {
+    echo "forward_tcp_ports in $(settings_file) must be a list of ports from 1024 to 65535, such as [2222]."
+    return 1
+  }
+  vm_args "$storage" "${mac//[[:space:]]/}" "$mem" "$cores" "$1" "$2" "$(default_gateway)" "$3" "${4:-false}" "$ports"
 }
 
 # lanai-vm-exec, the unit's ExecStart (plan: Architecture). It reads the

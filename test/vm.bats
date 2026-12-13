@@ -253,6 +253,53 @@ EOF
   assert_line "passt,id=hostnet0,ipv6=off,map-host-loopback=none"
 }
 
+@test "vm_args: forwarded ports go on passt's line alone, and the listener check still holds" {
+  local bad
+  run vm_args /vm/store 02:4B:81:73:3C:96 8 4 100 7 192.168.1.1 "" false 2222
+  assert_success
+  assert_line "passt,id=hostnet0,ipv6=off,map-host-loopback=none,dns-forward=192.168.1.1,tcp-ports=2222"
+  # QEMU's option syntax doubles the comma between the ports.
+  run vm_args /vm/store 02:4B:81:73:3C:96 8 4 100 7 "" "" false 2222,8022
+  assert_success
+  assert_line "passt,id=hostnet0,ipv6=off,map-host-loopback=none,tcp-ports=2222,,8022"
+  for bad in "2222,param=x" "2222,,8022" all 2222: 22 $'2222\n'; do
+    run vm_args /vm/store 02:4B:81:73:3C:96 8 4 100 7 192.168.1.1 "" false "$bad"
+    assert_failure
+    assert_output --partial "forwarded ports"
+  done
+  { cat "$REPO/lib/dockur-6.05.args"; printf '%s\n' -device foo,tcp-ports=2222; } >"$T/args"
+  LANAI_ARGS_TEMPLATE=$T/args run vm_args /vm/store 02:4B:81:73:3C:96 8 4 100 7 192.168.1.1 "" false 2222
+  assert_failure
+  assert_output --partial "refusing"
+}
+
+@test "forward_tcp_ports: nothing by default, a sorted list of valid ports, and anything else fails" {
+  local f bad
+  f=$(settings_file)
+  mkdir -p "${f%/*}"
+  run forward_tcp_ports
+  assert_success
+  assert_output ""
+  for bad in '{}' '{"forward_tcp_ports":[]}'; do
+    echo "$bad" >"$f"
+    run forward_tcp_ports
+    assert_success
+    assert_output ""
+  done
+  echo '{"forward_tcp_ports":[8022,2222,8022]}' >"$f"
+  run forward_tcp_ports
+  assert_success
+  assert_output 2222,8022
+  for bad in 2222 '"2222"' null false '["2222"]' '[22]' '[65536]' '[2222.5]' '[[2222]]' '{"a":2222}'; do
+    echo "{\"forward_tcp_ports\":$bad}" >"$f"
+    run forward_tcp_ports
+    assert_failure
+  done
+  echo 'not json' >"$f"
+  run forward_tcp_ports
+  assert_failure
+}
+
 @test "default_gateway: reads the gateway from ip's JSON, or nothing without one" {
   shim ip 'cat "$T/route.json"'
   export T
@@ -1160,6 +1207,23 @@ mv "$T/qemu.args.tmp" "$T/qemu.args"; exec sleep 30'
   assert [ ! -e "$T/qemu.args" ]
   run cat "$T/exec.out"
   assert_output --partial "symlink"
+}
+
+@test "lanai-vm-exec: forwards the ports in settings.json, and refuses a bad list" {
+  exec_shims
+  local f=$XDG_CONFIG_HOME/lanai/settings.json rc=0
+  echo '{"storage": "'"$T/win"'", "memory_gib": 8, "cores": 4, "forward_tcp_ports": ["2222"]}' >"$f"
+  start_exec
+  wait "$EXEC_PID" || rc=$?
+  ((rc != 0)) || fail "lanai-vm-exec succeeded"
+  assert [ ! -e "$T/qemu.args" ]
+  run cat "$T/exec.out"
+  assert_output --partial "forward_tcp_ports"
+  echo '{"storage": "'"$T/win"'", "memory_gib": 8, "cores": 4, "forward_tcp_ports": [2222]}' >"$f"
+  start_exec
+  wait_for_file "$T/qemu.args" "QEMU never started: $(cat "$T/exec.out")"
+  run cat "$T/qemu.args"
+  assert_line "passt,id=hostnet0,ipv6=off,map-host-loopback=none,dns-forward=192.168.1.1,tcp-ports=2222"
 }
 
 @test "lanai-vm-exec: refuses bad settings through vm_args" {
