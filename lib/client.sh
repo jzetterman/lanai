@@ -708,7 +708,7 @@ host_install_command() {
 # lanai-setup-host: in the terminal the panel opened, print the exact
 # command for the missing packages, run it (sudo asks for the password
 # there), and wait for Enter so the result stays readable. The one place
-# Lanai runs sudo (CLAUDE.md); it refuses outside a terminal.
+# Lanai runs sudo (AGENTS.md); it refuses outside a terminal.
 host_install() {
   local rc=0
   local -a pkgs
