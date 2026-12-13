@@ -22,6 +22,9 @@ panel_words() {
   jq -r --arg c "$1" --arg step "${3:-}" '
     # Every job writes panel-job.log, which the Logs section names Jobs;
     # direct actions write panel-run.log, which it names Actions.
+    # The memory warning of a start (boot_vm, memory_short). Only numbers are shown.
+    def memoryLow: (.memory_low | type) == "object" and (.memory_low.need_gib | type) == "number" and
+      (.memory_low.available_gib | type) == "string" and (.memory_low.available_gib | test("^[0-9]{1,4}[.][0-9]$"));
     def log: if ["setup","snapshot","delete-snapshot","restore","build-client"] | index([$c]) then "Jobs log"
       else "Actions log" end;
     def oldtask: " Until you run setup again, the old scale task undoes scales you pick in Windows," +
@@ -114,7 +117,13 @@ panel_words() {
       elif .scale_task_kind == "old" and .running == true then "Saved. Windows uses the saved scale the next time it starts." + oldtask
       elif .scale_task_kind == "old" then "Saved. Changes apply the next time Windows starts." + oldtask
       else "Saved. Changes apply the next time Windows starts." end
-    elif $c == "start" and .network == false then "Windows started without a network. Connect Linux to a network, then shut down and start Windows again."
+    elif $c == "start" and (.network == false or memoryLow) then
+      # Two warnings of a start that went on (boot_vm).
+      [if .network == false then "Windows started without a network. Connect Linux to a network, then shut down and start Windows again." else empty end,
+        if memoryLow then
+          "Windows started with less memory available than its setting: Linux has only \(.memory_low.available_gib) GiB available, and Windows is set to use \(.memory_low.need_gib) GiB. " +
+          "Windows or Linux apps may slow down or close. Close some apps, or lower Memory in Settings before the next start."
+        else empty end] | join(" ")
     else "" end' <<<"$2"
 }
 
@@ -315,7 +324,7 @@ cmd_panel() {
   local client_old=false signin_missing=false restart_missing=false task button auto client_case click_pending=false window_stale=false
   local seen=false
   local snapshot_paths='[]' items='[]' name restore log_rows path display label seconds
-  local check_since=null checks_stopped=false since vm_status
+  local check_since=null checks_stopped=false since vm_status graphics_words
   if (($#)); then
     if [[ $# != 3 || $1 != --pending || ! $2 =~ ^[A-Za-z0-9-]+$ || ! $3 =~ ^[0-9]+$ ]]; then
       emit false "" "Invalid panel input." ""; return 2
@@ -325,6 +334,8 @@ cmd_panel() {
   progress=$(image_activity)
   facts=$(shared_facts "$progress")
   status_details=$(status_facts "$facts")
+  # shellcheck disable=SC2046  # two numbers, or empty
+  graphics_words=$(client_graphics_words $(sed -n 's/^LanaiVideoMemory=//p' <<<"$status_details"))
   status=$(status_map <<<"$status_details")
   # Reuse the gathered facts without setup masking the VM's runtime state.
   vm_status=$(status_map <<<"$status_details"$'\nLanaiSetup=done')
@@ -509,6 +520,7 @@ cmd_panel() {
     --argjson auto "$auto" --argjson pending "$click_pending" --argjson seen "$seen" --argjson windowStale "$window_stale" \
     --arg wWait "$LANAI_AUTO_WAIT" --arg wRun "$LANAI_AUTO_RUN" --arg wReopen "$LANAI_AUTO_REOPEN" \
     --arg token "$token" --argjson at "$at" --argjson now "$EPOCHSECONDS" --arg facts "$status_details" --arg problem_line "$problem_line" \
+    --arg wGraphics "$graphics_words" \
     --arg invocation "$inv" --argjson checkSince "$check_since" --argjson checksStopped "$checks_stopped" '
     def button($show;$enable;$label): {show:$show,enable:($show and $enable),label:$label};
     ({"not-installed":["Not installed","Windows is not installed","No supported Windows install was found.","Install Windows with Omarchy, then continue setup."],
@@ -644,6 +656,8 @@ cmd_panel() {
       if $facts | contains("LanaiClient=timeout") then "The Windows window did not open in time. " +
         (if $dailyControls then "Try Open window again." elif $reopen then "Try Reopen the Windows window in Setup."
          else "Check the Windows window log, then shut down and continue setup." end) else empty end,
+      # The last window closed on a graphics driver error (client_ended).
+      if $facts | contains("LanaiClient=graphics") then $wGraphics else empty end,
       if $st.state != "version-mismatch" and ($facts | contains("LanaiDriverOld=")) then "The Windows display driver needs an update. Shut down and continue setup." else empty end,
       # A display recovery pending a minute or more, as status_map words it.
       ($facts | capture("(^|\n)LanaiNoPicture=(?<s>[0-9]+)") | .s | tonumber / 60 | floor |
@@ -704,7 +718,8 @@ cmd_panel() {
           ($d.reply.step == "3" and $d.reply.reason == null) | not)
        else true end)))) as $resultFailed |
     ($st.state == "failed" or (.restore.pending and ($restoring|not)) or $resultFailed or $launchFailed or
-      $auto.failed or ($facts | contains("LanaiHelpersMissing=") or contains("LanaiClient=timeout"))) as $failed |
+      $auto.failed or ($facts | contains("LanaiHelpersMissing=") or contains("LanaiClient=timeout") or
+        contains("LanaiClient=graphics"))) as $failed |
     .layout = (if .restore.pending or $restoring then "restoring"
       elif $timeout then "setup_timeout"
       elif .setup.show then (if $p.step == "6" then "setup_verify" else "setup" end)

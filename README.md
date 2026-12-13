@@ -285,6 +285,14 @@ Unsaved work is lost on a forced stop. If the display fails or builds mismatch,
 read the panel's cause, next step and named logs. Stop Lanai before using
 `omarchy-windows-vm` through RDP or its web console as the fallback.
 
+When Windows starts while Linux has less memory available than the Memory
+setting, Lanai starts it and warns with both amounts: Windows or Linux apps may
+slow down or close. Close some apps, or lower Memory in Settings before the next
+start. When the Windows window closes because the graphics driver reported an
+error, a desktop notification and the panel say so. This can happen when video
+memory is nearly full; on a host with `nvidia-smi`, the words give the video
+memory that was in use.
+
 Outside capture mode (below), Omarchy's Super shortcuts do **not** reach Windows;
 use Windows' onscreen menus. Outside capture, Ctrl+Alt+Del is Omarchy's shortcut to
 close all windows: it closes the Windows window too, though Windows keeps running.

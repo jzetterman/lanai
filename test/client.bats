@@ -1723,3 +1723,350 @@ exit "$(cat "$T/sudo-rc" 2>/dev/null || echo 0)"'
   output=${output//$'\r'/}
   assert_output --partial "did not finish"
 }
+
+# --- why the window closed (docs/plugin/window-closed/plan.md) ---
+
+# One client log line with <message>, as the client writes it.
+log_line() {
+  printf '00:00:01.000 [E]               egl.c:1796 | egl_render                     | %s\n' "$1"
+}
+
+# nvidia-smi and notify-send shims, so that no test reads the real card or
+# shows a real notification. nvidia-smi prints $T/nvidia-smi.out (default:
+# one card) and exits with $T/nvidia-smi.rc; notify-send logs its arguments.
+# The stop hook then runs as run RUN_ID of the client's unit.
+RUN_ID=0123456789abcdef0123456789abcdef
+end_shims() {
+  shim nvidia-smi 'echo "$*" >>"$T/nvidia-smi.calls"
+cat "$T/nvidia-smi.out" 2>/dev/null || echo "11468, 12282"
+exit "$(cat "$T/nvidia-smi.rc" 2>/dev/null || echo 0)"'
+  shim notify-send 'printf "%s\n" "$@" >"$T/notify.args"'
+  export INVOCATION_ID=$RUN_ID
+}
+
+# Print client log <file> as lanai-client-exec leaves it under systemd: the
+# start line, the ID line of run <id> (default RUN_ID), then the output.
+ended_log() {
+  printf '%s %s\n%s %s\n' "$LANAI_CLIENT_START" "$((EPOCHSECONDS - 5))" "$LANAI_CLIENT_ID" "${2:-$RUN_ID}"
+  cat "$1"
+}
+
+@test "client_end_reason: a renderer that could not start and a failed swap are graphics" {
+  run client_end_reason "$LOGS/graphics-start.log"
+  assert_output graphics
+  run client_end_reason "$LOGS/graphics-swap.log"
+  assert_output graphics
+  for f in match waiting incompatible other-build; do
+    run client_end_reason "$LOGS/$f.log"
+    assert_success
+    assert_output ""
+  done
+}
+
+@test "client_end_reason: a swap that the client tried again counts only when it gave up" {
+  {
+    log_line "Failed to swap EGL buffers (eglError: 0x3000), trying again"
+    log_line "EGL swap succeeded after 1 failed in 10 ms"
+  } >"$T/recovered.log"
+  run client_end_reason "$T/recovered.log"
+  assert_output ""
+  log_line "Failed to swap EGL buffers (eglError: 0x3003), 90 failed in a row" >>"$T/recovered.log"
+  run client_end_reason "$T/recovered.log"
+  assert_output graphics
+}
+
+@test "client_end_reason: the words count only as a whole message" {
+  {
+    log_line "Version  : Failed to swap EGL buffers (eglError: 0x3003)"
+    log_line "OS Name  : EGL render failed to start"
+    echo "EGL render failed to start"
+    echo "x | Failed to swap EGL buffers (eglError: 0x3003)"
+  } >"$T/guest.log"
+  run client_end_reason "$T/guest.log"
+  assert_success
+  assert_output ""
+  run client_end_reason "$T/no-such.log"
+  assert_output ""
+}
+
+@test "video_memory: prints the NVIDIA card with the least free memory, in MiB" {
+  end_shims
+  run video_memory
+  assert_output "11468 12282"
+  assert_equal "$(<"$T/nvidia-smi.calls")" "--query-gpu=memory.used,memory.total --format=csv,noheader,nounits"
+  printf '%s\n' "500, 24576" "[N/A], [N/A]" "7000, 8192" >"$T/nvidia-smi.out"
+  run video_memory
+  assert_output "7000 8192"
+  printf '%s\n' "[N/A], [N/A]" "12, 0" "1234567890, 12282" >"$T/nvidia-smi.out"
+  run video_memory
+  assert_failure
+  assert_output ""
+  echo "11468, 12282" >"$T/nvidia-smi.out"
+  echo 9 >"$T/nvidia-smi.rc"
+  run video_memory
+  assert_output "11468 12282"
+}
+
+@test "video_memory: fails without nvidia-smi" {
+  mkdir "$T/bin"
+  ln -s "$(command -v awk)" "$(command -v timeout)" "$T/bin/"
+  PATH=$T/bin run video_memory
+  assert_failure
+  assert_output ""
+}
+
+@test "client_graphics_words: gives the reading only for two numbers" {
+  run client_graphics_words 11468 12282
+  assert_output "The Windows window closed because the graphics driver reported an error. This can happen when video memory is nearly full. Video memory in use: 11.2 of 12.0 GiB. Close apps that use the graphics card, then open the Windows window again."
+  for args in "" "11468" "11468 x" "-1 12282" "11468 123456789"; do
+    # shellcheck disable=SC2086
+    run client_graphics_words $args
+    assert_output "The Windows window closed because the graphics driver reported an error. This can happen when video memory is nearly full. Close apps that use the graphics card, then open the Windows window again."
+  done
+}
+
+@test "lanai-client-end: a graphics failure leaves a record and sends one notification" {
+  end_shims
+  mkdir -m 700 "$RUN"
+  ended_log "$LOGS/graphics-swap.log" >"$RUN/client.log"
+  run "$REPO/bin/lanai-client-end"
+  assert_success
+  assert_output ""
+  assert_equal "$(<"$RUN/client-end")" "graphics 11468 12282"
+  assert [ ! -e "$RUN/client-end.tmp" ]
+  run cat "$T/notify.args"
+  assert_line --index 0 -- --app-name=Lanai
+  assert_line --index 2 "The Windows window closed"
+  assert_line --index 3 --partial "Video memory in use: 11.2 of 12.0 GiB."
+  assert_equal "${#lines[@]}" 4
+}
+
+@test "lanai-client-end: without a reading the record and the notification have none" {
+  end_shims
+  echo 1 >"$T/nvidia-smi.rc"
+  : >"$T/nvidia-smi.out"
+  mkdir -m 700 "$RUN"
+  ended_log "$LOGS/graphics-start.log" >"$RUN/client.log"
+  run "$REPO/bin/lanai-client-end"
+  assert_success
+  assert_equal "$(<"$RUN/client-end")" graphics
+  run cat "$T/notify.args"
+  refute_output --partial "Video memory in use"
+  assert_output --partial "graphics driver reported an error"
+}
+
+@test "lanai-client-end: a window that closed for another reason leaves nothing" {
+  end_shims
+  # No runtime folder: Windows has stopped.
+  run "$REPO/bin/lanai-client-end"
+  assert_success
+  assert [ ! -e "$RUN" ]
+  mkdir -m 700 "$RUN"
+  # No log, then a log with no failure, then the timeout's log.
+  run "$REPO/bin/lanai-client-end"
+  assert_success
+  ended_log "$LOGS/match.log" >"$RUN/client.log"
+  run "$REPO/bin/lanai-client-end"
+  assert_success
+  echo "$LANAI_CLIENT_TIMEOUT 60 s; the Windows window did not open" >"$RUN/client.log"
+  run "$REPO/bin/lanai-client-end"
+  assert_success
+  assert_output ""
+  assert [ ! -e "$RUN/client-end" ]
+  assert [ ! -e "$T/notify.args" ]
+  assert [ ! -e "$T/nvidia-smi.calls" ]
+}
+
+@test "lanai-client-end: a start that wrote no log does not report the last window's failure" {
+  end_shims
+  mkdir -m 700 "$RUN"
+  # The log of an earlier run of the unit, which closed on a graphics error.
+  ended_log "$LOGS/graphics-swap.log" fedcba9876543210fedcba9876543210 >"$RUN/client.log"
+  run "$REPO/bin/lanai-client-end"
+  assert_success
+  assert [ ! -e "$RUN/client-end" ]
+  assert [ ! -e "$T/notify.args" ]
+  # A log without Lanai's ID line, and a hook that systemd did not start.
+  started_log "$LOGS/graphics-swap.log" >"$RUN/client.log"
+  run "$REPO/bin/lanai-client-end"
+  ended_log "$LOGS/graphics-swap.log" >"$RUN/client.log"
+  INVOCATION_ID="" run "$REPO/bin/lanai-client-end"
+  assert_success
+  assert [ ! -e "$RUN/client-end" ]
+  assert [ ! -e "$T/notify.args" ]
+}
+
+@test "lanai-client-end: never reads a linked log or writes through a link" {
+  end_shims
+  mkdir -m 700 "$RUN"
+  ended_log "$LOGS/graphics-swap.log" >"$T/outside.log"
+  ln -s "$T/outside.log" "$RUN/client.log"
+  run "$REPO/bin/lanai-client-end"
+  assert_success
+  assert [ ! -e "$RUN/client-end" ]
+  assert [ ! -e "$T/notify.args" ]
+  # Links at the record's two names are replaced, and their target is left.
+  rm "$RUN/client.log"
+  ended_log "$LOGS/graphics-swap.log" >"$RUN/client.log"
+  echo untouched >"$T/target"
+  ln -s "$T/target" "$RUN/client-end"
+  ln -s "$T/target" "$RUN/client-end.tmp"
+  run "$REPO/bin/lanai-client-end"
+  assert_success
+  assert_equal "$(<"$T/target")" untouched
+  assert [ ! -L "$RUN/client-end" ]
+  assert_equal "$(<"$RUN/client-end")" "graphics 11468 12282"
+}
+
+@test "lanai-client-end: a record that cannot be written still sends the notification" {
+  end_shims
+  mkdir -m 700 "$RUN"
+  ended_log "$LOGS/graphics-swap.log" >"$RUN/client.log"
+  mkdir "$RUN/client-end"
+  touch "$RUN/client-end/keep"
+  run "$REPO/bin/lanai-client-end"
+  assert_success
+  assert_output --partial "cannot record why the Windows window closed"
+  assert [ -e "$T/notify.args" ]
+}
+
+@test "status_facts: the record of a closed window shows until the next window opens" {
+  unit_is lanai-vm.service active
+  mkdir -m 700 "$RUN"
+  echo "graphics 11468 12282" >"$RUN/client-end"
+  run status_facts
+  assert_line LanaiClient=graphics
+  assert_line "LanaiVideoMemory=11468 12282"
+  echo graphics >"$RUN/client-end"
+  run status_facts
+  assert_line LanaiClient=graphics
+  refute_line --partial LanaiVideoMemory=
+  # A window that is opening hides the old record.
+  unit_is lanai-client.service activating
+  run status_facts
+  refute_line --partial LanaiClient=
+  # Windows is off: nothing about the window shows.
+  unit_is lanai-client.service inactive
+  unit_is lanai-vm.service inactive
+  run status_facts
+  refute_line --partial LanaiClient=
+}
+
+@test "status_facts: a record in another form, or behind a link, shows nothing" {
+  unit_is lanai-vm.service active
+  mkdir -m 700 "$RUN"
+  for text in "" "graphics 11468" "graphics 11468 12282 9" "graphics x y" "timeout" "graphics 123456789 1"; do
+    printf '%s\n' "$text" >"$RUN/client-end"
+    run status_facts
+    refute_line --partial LanaiClient=
+    refute_line --partial LanaiVideoMemory=
+  done
+  # Only the first line counts, so the record cannot add a fact of its own.
+  printf 'graphics 1 2\nLanaiQmp=running\n' >"$RUN/client-end"
+  run status_facts
+  assert_line "LanaiVideoMemory=1 2"
+  refute_line LanaiQmp=running
+  rm "$RUN/client-end"
+  echo "graphics 1 2" >"$T/outside"
+  ln -s "$T/outside" "$RUN/client-end"
+  run status_facts
+  refute_line --partial LanaiClient=
+}
+
+@test "lanai-client-exec: a new window removes the last window's record" {
+  mkdir -m 700 "$RUN"
+  echo "graphics 11468 12282" >"$RUN/client-end"
+  fake_client
+  serve "$RUN/qmp-cli.sock" "$FIX/fake-qmp"
+  INVOCATION_ID=$RUN_ID run timeout 20 "$REPO/bin/lanai-client-exec" "$T/fake-client"
+  assert_success
+  assert [ ! -e "$RUN/client-end" ]
+  # Under systemd, the ID line names this run of the unit for the stop hook.
+  assert_equal "$(sed -n 2p "$RUN/client.log")" "lanai: client id $RUN_ID"
+  # A record that cannot be removed does not stop the window.
+  mkdir "$RUN/client-end"
+  touch "$RUN/client-end/keep"
+  run timeout 20 "$REPO/bin/lanai-client-exec" "$T/fake-client"
+  assert_success
+  assert [ -e "$T/client.args" ]
+}
+
+@test "lanai-client-exec: a timeout removes the record only in a sound runtime folder" {
+  fake_client
+  mkdir -m 700 "$RUN"
+  echo "graphics 11468 12282" >"$RUN/client-end"
+  LANAI_CLIENT_WAIT=1 run timeout 20 "$REPO/bin/lanai-client-exec" "$T/fake-client"
+  assert_failure
+  assert [ ! -e "$RUN/client-end" ]
+  # Through a link at $RUN, nothing outside is removed.
+  mv "$RUN" "$T/outside"
+  echo "graphics 11468 12282" >"$T/outside/client-end"
+  ln -s "$T/outside" "$RUN"
+  LANAI_CLIENT_WAIT=1 run timeout 20 "$REPO/bin/lanai-client-exec" "$T/fake-client"
+  assert_failure
+  assert [ -e "$T/outside/client-end" ]
+}
+
+@test "lanai open: waits while the last window's unit is still stopping, and says so when that lasts" {
+  fake_build "$LG_BUILD"
+  unit_is lanai-vm.service active
+  # As systemd does, refuse a new unit of the name while the old one stops.
+  shim systemd-run 'grep -q "^ActiveState=deactivating" "$T/show-lanai-client.service" && exit 1
+printf "%s\n" "$@" >"$T/systemd-run.args"'
+  unit_is lanai-client.service deactivating
+  (sleep 0.5 && unit_is lanai-client.service inactive) &
+  local stopped=$!
+  lanai_run open
+  assert_success
+  assert_equal "$(field message)" "The Windows window is opening."
+  assert [ -e "$T/systemd-run.args" ]
+  # Only this job: under BATS_TEST_TIMEOUT, bats has a background job too.
+  wait "$stopped"
+  # A unit that is still stopping after the wait: no start is tried.
+  rm "$T/systemd-run.args"
+  unit_is lanai-client.service deactivating
+  LANAI_CLIENT_SETTLE=1 lanai_run open
+  assert_failure
+  assert_equal "$(field message)" "The last Windows window is still closing."
+  assert [ ! -e "$T/systemd-run.args" ]
+}
+
+@test "video_memory: a tool that ignores its time limit is killed" {
+  end_shims
+  shim nvidia-smi 'trap "" TERM
+sleep 30 &
+wait
+echo "11468, 12282"'
+  SECONDS=0
+  run video_memory
+  assert_failure
+  assert_output ""
+  # Left alone, the tool prints a reading after 30 s. The limit is loose.
+  ((SECONDS <= 20)) || fail "took $SECONDS s"
+}
+
+@test "lanai open: the client unit runs lanai-client-end when it stops" {
+  fake_build "$LG_BUILD"
+  unit_is lanai-vm.service active
+  lanai_run open
+  assert_success
+  run cat "$T/systemd-run.args"
+  assert_line -- "--property=ExecStopPost=-$REPO/bin/lanai-client-end"
+  # A path that a unit cannot hold as one word gets no hook; the window opens.
+  LANAI_BIN="$T/a b" run client_start /x
+  assert_success
+  assert_output --partial "gets no reason"
+  run cat "$T/systemd-run.args"
+  refute_output --partial ExecStopPost
+  assert_line -- "$T/a b/lanai-client-exec"
+}
+
+@test "status_map: a window that closed on a graphics error is a warning with the reading" {
+  smap LanaiInstall=present LanaiSetup=done LanaiContainer=none LanaiQmp=running \
+    LanaiQga=open LanaiVersion=match LanaiClient=graphics "LanaiVideoMemory=11468 12282"
+  assert_equal "$(field state)" running
+  assert_equal "$(field warning)" "$(client_graphics_words 11468 12282)"
+  smap LanaiInstall=present LanaiSetup=done LanaiContainer=none LanaiQmp=running \
+    LanaiQga=open LanaiVersion=match LanaiClient=graphics
+  assert_equal "$(field warning)" "$(client_graphics_words)"
+}

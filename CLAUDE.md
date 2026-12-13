@@ -9,7 +9,8 @@ except its measured sessions; the Lanai plugin is being built (docs/plugin/).
 - `spike/` holds the software-mode test harness. `spike/work/` is gitignored scratch.
 - The Lanai plugin sits at the root: `manifest.json`, `bin/` (the `lanai` CLI,
   `lanai-copy`, the VM unit's `lanai-vm-exec`, `lanai-vm-stop` and
-  `lanai-vm-helper`, the client unit's `lanai-client-exec`, and `lanai-setup-host`,
+  `lanai-vm-helper`, the client unit's `lanai-client-exec` and `lanai-client-end`
+  (its stop hook, which says why a window closed), and `lanai-setup-host`,
   which installs the host packages in a terminal), `Widget.qml` (the bar glyph),
   `LanaiPanel.qml` (setup cards, VM controls, detail sections, drafts and
   confirmations), `LanaiModel.qml` (panel polling, literal command transport,

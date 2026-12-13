@@ -672,6 +672,22 @@ settings_seed() {
   printf '{"memory_gib":%d,"cores":%d,"source":"defaults"}\n' "$ram" "$cores"
 }
 
+# memory_short <memory-gib>: succeed, and print the host's available memory
+# in GiB with one decimal, when it is less than the VM's <memory-gib>.
+# QEMU takes the VM's memory only as Windows touches it, so a start with
+# too little succeeds and the host runs short later; boot_vm warns at the
+# start. MemAvailable is the kernel's estimate of what new programs can use
+# without swapping. Without that line there is no warning. LANAI_PROC swaps
+# /proc.
+memory_short() {
+  awk -v need="$1" '$1 == "MemAvailable:" && $2 ~ /^[0-9]+$/ { kb = $2; found = 1; exit }
+    END {
+      if (!found || kb >= need * 1048576) exit 1
+      # Rounded down, so the amount never reads as the setting.
+      printf "%.1f\n", int(kb * 10 / 1048576) / 10
+    }' "${LANAI_PROC:-/proc}/meminfo" 2>/dev/null
+}
+
 # host_monitors [<seconds>]: print `hyprctl monitors -j`, waiting at most
 # <seconds> (default 5; the scale feed passes 1). Fails without Hyprland.
 host_monitors() {
@@ -858,7 +874,10 @@ shared_facts() {
 # LanaiSetup, LanaiContainer, LanaiForced, LanaiLastRun, and for an active
 # unit LanaiWindow=true when it shows QEMU's window, LanaiQmp, LanaiQga,
 # LanaiHelpersMissing, LanaiStopAge,
-# LanaiClient=timeout when the client gave up waiting for QEMU, and
+# LanaiClient=timeout when the client gave up waiting for QEMU,
+# LanaiClient=graphics when the last window closed on a graphics driver
+# error (client_ended's record), then with LanaiVideoMemory=<used> <total>
+# in MiB when the record has a reading, and
 # LanaiNoPicture=<seconds> while a display recovery has been pending that
 # long, recovery_pending_age),
 # LanaiVersion (version_check's verdict on client.log for an active unit,
@@ -867,7 +886,7 @@ shared_facts() {
 # build. QMP is asked on qmp-cli.sock, in one short session. It also
 # records the guest version the client log names (guest_version_set).
 status_facts() {
-  local show active inv s run out name missing="" rinv at version=unknown old="" first=""
+  local show active inv s run out name missing="" rinv at version=unknown old="" first="" closed=""
   show=${1:-$(shared_facts)}
   printf '%s\n' "$show"
   active=$(sed -n 's/^ActiveState=//p' <<<"$show")
@@ -911,6 +930,13 @@ status_facts() {
         echo LanaiClient=timeout
       fi
     fi
+    # client_exec removes the record when it writes a new log, also the
+    # timeout's. A window that is opening hides the record meanwhile.
+    closed=$(client_end_get)
+    if [[ -n $closed ]] && ! client_active; then
+      echo LanaiClient=graphics
+      [[ $closed == graphics ]] || echo "LanaiVideoMemory=${closed#graphics }"
+    fi
   fi
   echo "LanaiVersion=$version"
   old=$(guest_version_behind) || old=""
@@ -924,8 +950,9 @@ status_facts() {
 # a forced stop, with its likely causes, spec 19; only from last-run, which
 # the panel clears once shown), forced_pending (the VM was force-stopped or
 # its stop timed out, and the next start will report it), warning (helpers
-# that stopped, a client that gave up waiting for QEMU, or a guest driver
-# that is not the pinned build), force_stop (true once a shutdown from the
+# that stopped, a client that gave up waiting for QEMU, a window that closed
+# on a graphics driver error, or a guest driver that is not the pinned
+# build), force_stop (true once a shutdown from the
 # bar has run 15 seconds, spec 16), active (the unit runs, starts or stops:
 # an active VM before setup is done also reads setup-needed, so the panel
 # needs it during the setup boot), setup_done (LanaiSetup is done),
@@ -1016,6 +1043,9 @@ status_map() {
   # status_facts reports LanaiClient only for an active unit.
   if [[ ${f[LanaiClient]:-} == timeout ]]; then
     warning+="${warning:+ }The Windows window did not open: QEMU did not answer within $LANAI_CLIENT_WAIT s. Try Open again."
+  elif [[ ${f[LanaiClient]:-} == graphics ]]; then
+    # shellcheck disable=SC2086  # two numbers, or empty
+    warning+="${warning:+ }$(client_graphics_words ${f[LanaiVideoMemory]:-})"
   fi
   # A refused size on a still desktop also sends no picture, so the note
   # never says the display is stuck.
@@ -1173,9 +1203,12 @@ runtime_refresh() {
 # that guess. A window boot needs WAYLAND_DISPLAY, carried in boot.json.
 # Setup boots open a round before starting and set step5 false once the
 # unit starts. The reply includes window, last_run for the panel's forced
-# stop notice, and network false when the host has no default route.
+# stop notice, network false when the host has no default route, and
+# memory_low (need_gib, available_gib) when Linux has less memory available
+# than the VM's setting (memory_short). Both are warnings: the start goes on.
 boot_vm() {
   local setup=$1 window=${2:-auto} step6=${3:-false} reason settings step save monitors monitor s dir media="" last="" next="wait for Windows to start"
+  local mem="" avail
   local message="Windows is starting." network=true
   if ! lanai_flock; then
     emit false "" "$LANAI_BUSY." "try again when it finishes" '{"reason":"busy"}'
@@ -1242,6 +1275,13 @@ boot_vm() {
     network=false
     message="Windows is starting without a network: the host has no default route."
   fi
+  # A warning only (John's call, 2026-11-30): the start goes on.
+  read -r mem _ < <(vm_settings 2>/dev/null) || true
+  if [[ $mem =~ ^[0-9]+$ ]] && avail=$(memory_short "$mem"); then
+    message+=" Linux has only $avail GiB of memory available, and Windows is set to use $mem GiB, so Windows or Linux apps may slow down or close."
+  else
+    avail=""
+  fi
   if ! runtime_refresh >&2; then
     emit false failed "Lanai could not install its runtime copy or VM unit." "see the error output"
     return 1
@@ -1266,9 +1306,10 @@ boot_vm() {
   [[ ! -f $s/last-run ]] || last=$(<"$s/last-run")
   emit true starting "$message" "$next" \
     "$(jq -n -c --argjson scale "$step" --arg last "$last" --argjson network "$network" \
-      --argjson window "$window" \
+      --argjson window "$window" --arg need "$mem" --arg available "$avail" \
       '{scale: $scale, network: $network, window: $window,
-        last_run: (if $last == "" then null else $last end)}')"
+        last_run: (if $last == "" then null else $last end)} +
+        (if $available == "" then {} else {memory_low: {need_gib: ($need | tonumber), available_gib: $available}} end)')"
 }
 
 # status: print the VM's state for the bar (spec 10).
@@ -1316,7 +1357,9 @@ cmd_stop() {
 # when lanai-client.service already runs, so there is never a second
 # client; else records the guest version the last client log names, picks
 # the client build (build_select) and starts the unit, which waits for QEMU
-# itself. Returns at once. Refuses while a setup boot shows QEMU's window:
+# itself. Returns at once, except that it first waits while the last
+# window's unit is still stopping (client_settle), and refuses when that
+# takes too long. Refuses while a setup boot shows QEMU's window:
 # the guest has no IDD yet, so a client would show nothing.
 cmd_open() {
   local st pid client out
@@ -1328,6 +1371,10 @@ cmd_open() {
   if boot_window; then
     emit false "" "Windows shows in QEMU's window during this setup boot, so the Looking Glass window would stay empty." \
       "use QEMU's window"
+    return 1
+  fi
+  if ! client_settle; then
+    emit false "" "The last Windows window is still closing." "try Open again in a moment"
     return 1
   fi
   if ! client_active; then

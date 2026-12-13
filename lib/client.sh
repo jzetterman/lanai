@@ -15,6 +15,12 @@ LANAI_CLIENT_UNIT=lanai-client.service
 # mean the IDD is missing.
 LANAI_CLIENT_WAIT=${LANAI_CLIENT_WAIT:-60}
 LANAI_IDD_WAIT=30
+# Seconds lanai open waits while the last window's unit is still stopping
+# (tests shorten it). The unit's stop hook, client_ended, runs its two tools
+# for at most 5 s together (each ended at 2 s and killed 0.5 s later), plus
+# the time to read the log. The clock counts whole seconds, so the wait is
+# between 7 and 8 s.
+LANAI_CLIENT_SETTLE=${LANAI_CLIENT_SETTLE:-8}
 # Bytes kept from the end of each old client log (16 MiB; tests shrink it).
 LANAI_CLIENT_LOG_KEEP=16777216
 
@@ -203,6 +209,22 @@ client_active() {
   local st
   st=$(systemctl --user show -p ActiveState --value "$LANAI_CLIENT_UNIT" 2>/dev/null) || return 1
   [[ $st == active || $st == activating || $st == reloading ]]
+}
+
+# client_settle: wait while lanai-client.service is stopping, for about
+# LANAI_CLIENT_SETTLE seconds by the clock. Its stop hook (client_ended)
+# keeps the unit loaded for a moment after the window closes, and a new unit
+# of the same name cannot start until then. Fails when the unit is still
+# stopping after the wait. Any other state costs one read and no wait; a
+# read that fails or takes over 2 s ends the wait, and lanai open goes on.
+client_settle() {
+  local st deadline=$((SECONDS + LANAI_CLIENT_SETTLE))
+  while :; do
+    st=$(timeout 2 systemctl --user show -p ActiveState --value "$LANAI_CLIENT_UNIT" 2>/dev/null) || return 0
+    [[ $st == deactivating ]] || return 0
+    ((SECONDS < deadline)) || return 1
+    sleep 0.1
+  done
 }
 
 # Print the main pid of lanai-client.service, or nothing.
@@ -429,6 +451,7 @@ client_exec() {
     # never creates it (the VM does); ! -L, so the log is never written
     # through a symlink.
     if [[ -d $run && ! -L $run ]] && run_dir_check >/dev/null; then
+      rm -f -- "$run/client-end" 2>/dev/null || true
       client_log_keep "$run"
       printf '%s\n' "$msg" >"$log"
     fi
@@ -438,13 +461,117 @@ client_exec() {
     echo "lanai: $problem" >&2
     return 1
   }
+  # Why the last window closed is old news once this one has a log. Only in
+  # a checked $RUN, and a record that cannot go never stops the window.
+  rm -f -- "$run/client-end" 2>/dev/null || true
   mapfile -t args < <(client_args "$run")
   client_log_keep "$run"
-  id=$(</proc/sys/kernel/random/uuid)
+  # Under systemd the ID is this run of the unit, so that the stop hook
+  # (client_ended) knows its own log from one an earlier run left.
+  id=${INVOCATION_ID:-}
+  [[ $id =~ ^[0-9a-f]{32}$ ]] || id=$(</proc/sys/kernel/random/uuid)
   printf '%s %s\n%s %s\n' "$LANAI_CLIENT_START" "$EPOCHSECONDS" "$LANAI_CLIENT_ID" "$id" >"$log"
   # Appending puts the client's writes at the new end after lanai-vm-exec
   # keeps a copy and empties client.log at the next VM start.
   exec "$client" "${args[@]}" >>"$log" 2>&1
+}
+
+# --- why the window closed (docs/plugin/window-closed/plan.md) ---
+
+# client_end_reason <client-log>: print "graphics" when the log shows that
+# the client ended because the graphics driver failed, else nothing. Two
+# lines of the pinned client say so: its renderer could not start, or a
+# buffer swap failed and the client did not try again (a client that tries
+# again ends that line with "trying again"). The guest can forge either
+# line through its version string, so the result only ever chooses between
+# Lanai's own fixed words and none.
+client_end_reason() {
+  [[ -r $1 ]] || return 0
+  awk '{
+      # <time> [L] <file>:<line> | <function> | <message>, as version_check reads it.
+      i = index($0, " | "); if (!i) next
+      rest = substr($0, i + 3); j = index(rest, " | "); if (!j) next
+      msg = substr(rest, j + 3)
+    }
+    msg == "EGL render failed to start" { found = 1 }
+    index(msg, "Failed to swap EGL buffers (") == 1 && msg !~ /trying again$/ { found = 1 }
+    END { if (found) print "graphics" }' "$1"
+}
+
+# video_memory: print "<used> <total>" in MiB for the NVIDIA card with the
+# least free video memory. Fails when nvidia-smi is missing, gives no
+# usable line, or takes over 2 s (it is then ended, and killed 0.5 s later).
+# Cards of other makers give no reading.
+video_memory() {
+  command -v nvidia-smi >/dev/null || return 1
+  timeout -k 0.5 2 nvidia-smi --query-gpu=memory.used,memory.total --format=csv,noheader,nounits 2>/dev/null |
+    awk -F ', *' '$1 ~ /^[0-9]+$/ && $2 ~ /^[0-9]+$/ && length($1) < 9 && length($2) < 9 && $2 + 0 > 0 {
+        free = $2 - $1
+        if (!n++ || free < least) { least = free; used = $1; total = $2 }
+      }
+      END { if (!n) exit 1; print used, total }'
+}
+
+# client_graphics_words [<used MiB> <total MiB>]: the words for a window
+# that closed on a graphics driver error, for lanai status, the panel and
+# the desktop notification. The reading is given as a fact: the log does not
+# prove that video memory was the cause.
+client_graphics_words() {
+  local w="The Windows window closed because the graphics driver reported an error. This can happen when video memory is nearly full."
+  if [[ ${1:-} =~ ^[0-9]{1,8}$ && ${2:-} =~ ^[0-9]{1,8}$ ]]; then
+    w+=" Video memory in use: $(awk -v u="$1" -v t="$2" 'BEGIN { printf "%.1f of %.1f GiB", u / 1024, t / 1024 }')."
+  fi
+  printf '%s Close apps that use the graphics card, then open the Windows window again.\n' "$w"
+}
+
+# client_end_get: print the record client_ended left in $RUN/client-end,
+# "graphics" or "graphics <used MiB> <total MiB>". Prints nothing when
+# there is none, or when it is not in that form.
+client_end_get() {
+  local f line=""
+  f=$(run_dir 2>/dev/null)/client-end
+  [[ -f $f && ! -L $f ]] || return 0
+  IFS= read -r line <"$f" || true
+  [[ ! $line =~ ^graphics(\ [0-9]{1,8}\ [0-9]{1,8})?$ ]] || printf '%s\n' "$line"
+}
+
+# client_ended: the ExecStopPost of lanai-client.service (bin/lanai-client-end),
+# run each time the client's unit stops. When client.log gives a reason
+# (client_end_reason), it reads the video memory, records both in
+# $RUN/client-end for lanai status and the panel, and sends one desktop
+# notification. client_exec removes the record when the next window opens,
+# and lanai-vm-exec at the next start of Windows. A window that the user
+# closed, or that a shutdown stopped, leaves no record. It never fails, so
+# it never changes the unit's result. The unit is "deactivating" while it
+# runs: the time to read the log, and at most 5 s for the two tools (each
+# is ended at 2 s and killed 0.5 s later). The hook as a whole has no time
+# limit. lanai open waits 7 to 8 s for it (client_settle).
+client_ended() {
+  local run log reason vram second=""
+  run=$(run_dir 2>/dev/null) || return 0
+  log=$run/client.log
+  [[ -d $run && ! -L $run && -f $log && ! -L $log ]] || return 0
+  # Only the log that this run of the unit wrote (client_exec's ID line). A
+  # start that failed before it wrote one leaves the last window's log.
+  [[ ${INVOCATION_ID:-} =~ ^[0-9a-f]{32}$ ]] || return 0
+  {
+    IFS= read -r _
+    IFS= read -r second
+  } <"$log" || true
+  [[ $second == "$LANAI_CLIENT_ID $INVOCATION_ID" ]] || return 0
+  reason=$(client_end_reason "$log" 2>/dev/null) || return 0
+  [[ -n $reason ]] || return 0
+  vram=$(video_memory) || vram=""
+  # noclobber: never write through a link left at the temporary name.
+  rm -f -- "$run/client-end.tmp"
+  if ! (set -o noclobber && printf '%s\n' "$reason${vram:+ $vram}" >"$run/client-end.tmp") 2>/dev/null ||
+    ! mv -fT -- "$run/client-end.tmp" "$run/client-end"; then
+    echo "lanai: cannot record why the Windows window closed in $run" >&2
+  fi
+  command -v notify-send >/dev/null || return 0
+  # shellcheck disable=SC2086  # vram is two numbers or empty
+  timeout -k 0.5 2 notify-send --app-name=Lanai --icon=dialog-warning "The Windows window closed" \
+    "$(client_graphics_words $vram)" >/dev/null 2>&1 || true
 }
 
 # Start lanai-client.service running lanai-client-exec <client>, outside
@@ -454,14 +581,24 @@ client_exec() {
 # the client too (even when ExecStop is killed at TimeoutStopSec), and
 # unlike Requires= or BindsTo= it never starts the VM. session.slice, like
 # the VM's: Omarchy has oomd kill in app.slice under memory pressure.
+# ExecStopPost= runs lanai-client-end (client_ended) each time the unit
+# stops; "-" keeps its result out of the unit's. systemd splits that value
+# into words and can expand "$" in it, so only a path of plain characters
+# gets the hook. With any other path the window still opens, and only the
+# reason for a closed window is lost.
 client_start() {
   local v
-  local -a env=()
+  local -a env=() hook=()
   for v in WAYLAND_DISPLAY XDG_RUNTIME_DIR XDG_CONFIG_HOME XDG_STATE_HOME XDG_DATA_HOME XDG_CACHE_HOME; do
     [[ -z ${!v:-} ]] || env+=("--setenv=$v=${!v}")
   done
+  if [[ $LANAI_BIN =~ ^/[A-Za-z0-9._/@+:,~=-]*$ ]]; then
+    hook=("--property=ExecStopPost=-$LANAI_BIN/lanai-client-end")
+  else
+    echo "lanai: $LANAI_BIN cannot go in a unit, so a closed Windows window gets no reason" >&2
+  fi
   systemd-run --user --collect --quiet --unit="${LANAI_CLIENT_UNIT%.service}" \
-    --description="Lanai Windows window" --property="PartOf=$LANAI_UNIT" --slice=session.slice \
+    --description="Lanai Windows window" --property="PartOf=$LANAI_UNIT" "${hook[@]}" --slice=session.slice \
     --expand-environment=no "${env[@]}" -- "$LANAI_BIN/lanai-client-exec" "$1"
 }
 
