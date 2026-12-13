@@ -1,6 +1,8 @@
 #!/usr/bin/env bats
 # Panel decisions use isolated files and functions, never sockets or a VM.
-# shellcheck disable=SC2030,SC2031,SC2034,SC2329,SC2016
+# SC2032: the systemctl functions here cannot fake client_settle's
+# `timeout 2 systemctl`. No test in this file reaches it.
+# shellcheck disable=SC2030,SC2031,SC2032,SC2034,SC2329,SC2016
 load helpers
 load panel-fixtures
 
