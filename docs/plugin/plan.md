@@ -25,6 +25,42 @@ the copy's file list, sizes and SHA-256 against the source while the lock is sti
 held; then release it. `reflink_tree` is the shared core that snapshot and restore also
 use.
 
+Remove a test copy with `bin/lanai-copy-remove <dir>`, never with `rm`. A reflink clone
+or a delete of an image changes one btrfs reference for each extent, and all writers
+on the filesystem wait while btrfs commits them. On 2026-12-13 an agent cloned and
+deleted John's two images (1,791,127 and 319,922 extents) twice in nine minutes, for a
+rehearsal that a small stand-in file would have served. The kernel's I/O pressure
+(`/proc/pressure/io`, `full avg300`) reached 37%, and the desktop was close to
+unusable. `lanai-copy-remove` takes the same disk lock as `lanai-copy`, then truncates
+`data.img` from its end in steps (`LANAI_REMOVE_STEP_MIB`, 128). After each step that
+freed blocks it sleeps (`LANAI_REMOVE_PAUSE`, 1 s) and then waits while the pressure's
+`some avg10` is above `LANAI_REMOVE_PRESSURE` (5%). It refuses Lanai's storage
+location and `~/.windows` (by path and by file identity), a symlink, a path with a
+newline, a disk a VM holds, an image with a second name (a hard link, whose other
+name would lose its data too), and a folder with any file that is not part of an
+omarchy-windows-vm install. After those checks it works in the folder it entered and
+on the image it opened, not on their names, so a rename during the run cannot point
+it at another disk. It removes `data.img` last. A run that stops partway leaves a
+shorter image or an empty folder, and a second run finishes either. Snapshot delete
+and restore in the panel still remove an image in one step; whether one such pass is
+noticeable is not measured.
+
+First real run, 2026-12-13, on John's host (a Crucial P3 Plus under LUKS, metadata
+DUP): two copies of 500,631 and 1,568,446 extents went in 8 and 36 minutes and freed
+74.5 GiB. The tool waited 42 times for a busy disk. In the dense end of the larger
+image the pressure samples peaked near 10% (`avg60`); elsewhere `avg10` stayed under
+1%. That run used the script's first version, before the review's fixes. The fixes
+changed its checks, not its pace.
+
+Known limits, declined. Both need another program to act on the copy during the run,
+and the reviewers put each under 1% of runs:
+
+- A file that another program puts into the folder during the run is removed with it,
+  because the last check and the unlink are two steps.
+- A second name (hard link) made for `data.img` during the run stops the run at the
+  next step. A link made in the instant between one step's check and its truncation
+  still loses that one step (128 MiB) from the linked file.
+
 ## Architecture
 
 - **Plugin at the repo root.** `manifest.json`, `Widget.qml` and panel QML, `bin/`,
@@ -4727,3 +4763,7 @@ and runs the diff gate.
 | diff (setup checks, phases A-B) | John | 2026-10-18 | Accepted stage b at its cap with round 3's fixes integrated and not reviewed again; approved one more stage a round (a 4th, past the cap) on the final diff |
 | diff (setup checks, phases A-B) | a (gpt-6.1-sol) | 4 (full, rerun on the final diff, approved by John past the cap) | 1 P2, 0 refuted, 0 downgraded to nit; confirmed and integrated by Claude, test first: step6-checked is stamped when the other checks pass, not with the time read before slow QMP and guest-agent calls, so the scale task keeps its full 2 minutes (the new test fails on the old code). Full suite 894/894 |
 | diff (setup checks, phases A-B) | John | 2026-10-18 | Closed the diff gate with the round 4 fix (one word, with its test) integrated and not reviewed again |
+| diff (lanai-copy-remove) | a (gpt-6.1-sol) | 1 (full) | 3 P1, 4 P2; all confirmed and integrated by Claude, each with a test: a hard-linked image, a path ending in a newline and a rename during the run could reach another disk; the name allow-list matched substrings; `data.img` went first, so a stopped run could not be finished; the pressure check dropped the fraction and broke on `08`; `link//` passed the symlink check |
+| diff (lanai-copy-remove) | a (gpt-6.1-sol) | 2 (delta) | Round 1's seven confirmed fixed. 4 P1 (each a race with another program, each put under 1% of runs), 1 P3. Three P1 integrated: the lock is taken before the image is opened and must hold that image; a symlink at `data.img` is refused again after the open; a second name made during the run stops it. A new test showed the first form of the lock check could not fail (qemu-io inherited the open image); fixed by the order. Declined, odds logged above: files put into the folder during the run. P3 (README promised a pause after every step) fixed |
+| diff (lanai-copy-remove) | a (gpt-6.1-sol) | 3 (delta, cap) | Round 2's fixes 1, 2 and 5 confirmed; both new tests fail under matching mutations. 1 P1, 1 P2, each put under 1% of runs. P1 declined, odds logged above: the link check and the truncation are two steps, so a hard link made between them loses one step. P2 integrated by Claude, not reviewed again: the image is opened for reading, so a `data.img` moved away at that instant is no longer replaced by an empty file |
+| diff (lanai-copy-remove) | John | 2026-12-13 | Accepted the two declined findings (files put into the folder during the run; a hard link made between a step's check and its truncation) and closed the gate at the cap, with round 3's P2 fix integrated and not reviewed again |

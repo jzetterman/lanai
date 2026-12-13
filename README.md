@@ -62,6 +62,19 @@ disk lock so no VM starts during the copy, and checks each file's SHA-256 before
 renames the copy into place. The [acceptance plan](docs/plugin/plan.md#phase-8-acceptance)
 lists the rehearsal checks.
 
+When you no longer need the copy, remove it with the same checkout, not with `rm`:
+
+```sh
+bin/lanai-copy-remove ~/lanai-rehearsal
+```
+
+On btrfs, deleting a disk image drops one reference for each of its extents, and a
+used image has over a million. While the filesystem commits them, every other program
+that writes to the same filesystem waits, so one `rm` can stall the whole desktop for
+minutes. `lanai-copy-remove` shrinks the image in small steps, pauses after each step
+that freed space, and waits longer while the kernel reports I/O pressure. It refuses Lanai's storage
+location and `~/.windows`. A large copy takes about half an hour.
+
 Stop the container VM before setup. For the released plugin, the host commands are:
 
 ```sh

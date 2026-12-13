@@ -1,0 +1,163 @@
+#!/usr/bin/env bash
+# lanai-copy-remove <dir>: remove a test copy that lanai-copy made, slowly
+# enough that the desktop stays usable.
+#
+# A plain `rm` of a disk image is not cheap on btrfs: the filesystem drops
+# one reference for every extent, a used image has over a million, and while
+# it commits them every other program that writes to the same filesystem
+# waits. This script shrinks data.img from its end in small steps instead.
+# After each step that freed blocks it pauses, and it waits longer while the
+# kernel reports I/O pressure. Then it removes the folder.
+#
+# It holds QEMU's write lock on <dir>/data.img for the whole run, so it
+# refuses while a VM uses the disk. It refuses Lanai's own storage location,
+# ~/.windows, a symlink, an image that has a second name (a hard link), and a
+# folder that holds anything but an omarchy-windows-vm install. After its
+# checks it works on the folder and the image it opened, not on their names,
+# so a rename during the run cannot point it at another disk. There is no
+# undo, and a run that stops partway leaves a shorter data.img or an empty
+# folder: run it again to finish.
+#
+# Pace (environment): LANAI_REMOVE_STEP_MIB (128), LANAI_REMOVE_PAUSE (1, in
+# seconds) and LANAI_REMOVE_PRESSURE (5: wait while the "some avg10" I/O
+# pressure is above this percentage). LANAI_PROC swaps /proc.
+set -euo pipefail
+
+# shellcheck source-path=SCRIPTDIR source=../lib/lanai.sh
+source "$(dirname -- "$(readlink -f -- "${BASH_SOURCE[0]}")")/../lib/lanai.sh"
+
+# Print an error and exit. The EXIT trap releases the lock.
+die() {
+  printf 'lanai-copy-remove: %s\n' "$*" >&2
+  exit 1
+}
+
+# Succeed while the kernel's 10-second I/O pressure is above <percent>. A
+# kernel without pressure numbers never counts as busy.
+disk_busy() {
+  local avg
+  avg=$(sed -n 's/^some avg10=\([0-9]\{1,3\}\)\.\([0-9][0-9]\) .*/\1 \2/p' \
+    "${LANAI_PROC:-/proc}/pressure/io" 2>/dev/null) || return 1
+  [[ $avg =~ ^([0-9]+)\ ([0-9]{2})$ ]] || return 1
+  ((10#${BASH_REMATCH[1]} * 100 + 10#${BASH_REMATCH[2]} > 10#$1 * 100))
+}
+
+# Succeed when <name> is one of the files an install holds.
+store_name() {
+  local n
+  for n in $LANAI_STORE_NAMES; do
+    [[ $n != "$1" ]] || return 0
+  done
+  return 1
+}
+
+main() {
+  if (($# != 1)); then
+    echo "usage: lanai-copy-remove <dir>" >&2
+    exit 2
+  fi
+  local dir=$1 real live f name img size total links blocks next waited count=0 held
+  local step=${LANAI_REMOVE_STEP_MIB:-128} pause=${LANAI_REMOVE_PAUSE:-1} limit=${LANAI_REMOVE_PRESSURE:-5}
+  [[ $step =~ ^[1-9][0-9]{0,5}$ ]] || die "LANAI_REMOVE_STEP_MIB must be a whole number from 1 to 999999"
+  [[ $pause =~ ^[0-9]{1,3}([.][0-9]{1,3})?$ ]] || die "LANAI_REMOVE_PAUSE must be a number of seconds"
+  [[ $limit =~ ^[0-9]{1,2}$ ]] || die "LANAI_REMOVE_PRESSURE must be a whole number from 0 to 99"
+
+  # Every trailing slash goes, so that "link//" is still seen as a symlink.
+  while [[ $dir == */ && $dir != / ]]; do dir=${dir%/}; done
+  [[ -d $dir && ! -L $dir ]] || die "$1 is not a folder (a symlink is refused)"
+  # The x keeps a trailing newline in the path from being dropped.
+  real=$(realpath -e -- "$dir" && printf x) || die "cannot resolve $1"
+  real=${real%$'\n'x}
+  [[ $real != *$'\n'* ]] || die "the folder's path must not contain a newline"
+  live=$(storage_dir) || die "cannot read Lanai's storage location, so cannot tell whether $1 is it"
+  # By name and by identity: -ef also sees a bind mount of the same folder.
+  [[ $real != "$live" && ! $real -ef $live ]] || die "$1 is Lanai's storage location"
+  [[ $real != "$(realpath -m -- "$HOME/.windows")" && ! $real -ef $HOME/.windows ]] || die "$1 is ~/.windows"
+
+  # From here the folder is the working directory, whatever its name becomes.
+  cd -- "$real" || die "cannot enter $1"
+  [[ . -ef $real ]] || die "$1 changed while it was checked"
+  for f in ./* ./.[!.]* ./..?*; do
+    [[ -e $f || -L $f ]] || continue
+    name=${f#./}
+    store_name "$name" && [[ -f $f && ! -L $f ]] ||
+      die "$1 holds ${name@Q}, which is not part of a test copy; nothing was removed"
+    count=$((count + 1))
+  done
+  if ((count == 0)); then
+    # What a run leaves when it stops after its last file.
+    cd /
+    rmdir -- "$real" || die "cannot remove the empty folder $1"
+    echo "removed $real"
+    return 0
+  fi
+  [[ -f ./data.img ]] || die "$1 has no data.img"
+
+  # The lock first, so that qemu-io cannot inherit the image opened below:
+  # the check of what it holds must see its own open file.
+  lock_disk ./data.img ||
+    die "cannot lock $1/data.img ($LANAI_LOCK_ERROR): stop the VM that uses $1, then try again"
+  trap unlock_disk EXIT
+
+  # The open image: every later size, truncate and check goes through it.
+  # Opened for reading, which never creates a file; truncate opens it again
+  # for writing through /dev/fd.
+  exec {img}<./data.img || die "cannot open $1/data.img"
+  # -L again: a symlink put there since the loop above would pass -ef.
+  [[ ! -L ./data.img && ./data.img -ef /dev/fd/$img ]] || die "$1/data.img changed while it was checked"
+  [[ $(stat -L -c %h "/dev/fd/$img") == 1 ]] ||
+    die "$1/data.img has a second name (a hard link), so shrinking it would destroy that file too"
+  [[ ! /dev/fd/$img -ef $live/data.img && ! /dev/fd/$img -ef $HOME/.windows/data.img ]] ||
+    die "$1/data.img is the disk in Lanai's storage location or ~/.windows"
+  # The lock is on what qemu-io opened by name. It must be this image.
+  held=0
+  for f in "/proc/$LANAI_LOCK_PID/fd"/*; do
+    [[ ! $f -ef /dev/fd/$img ]] || held=1
+  done
+  ((held)) || die "$1/data.img changed while it was locked"
+
+  total=$(stat -L -c %s "/dev/fd/$img")
+  size=$total
+  step=$((step * 1048576))
+  next=$total
+  while ((size > 0)); do
+    # A second name made during the run (a hard-link backup) stops it.
+    read -r links blocks < <(stat -L -c '%h %b' "/dev/fd/$img")
+    [[ $links == 1 ]] ||
+      die "$1/data.img got a second name during the run; stopped with $size of $total bytes left"
+    size=$((size > step ? size - step : 0))
+    truncate -s "$size" "/dev/fd/$img"
+    # A step over a hole freed nothing and needs no pause.
+    if [[ $(stat -L -c %b "/dev/fd/$img") != "$blocks" ]]; then
+      sleep "$pause"
+      waited=0
+      while disk_busy "$limit"; do
+        ((waited)) || echo "lanai-copy-remove: the disk is busy; waiting"
+        waited=1
+        sleep 2
+      done
+    fi
+    # One progress line for about each tenth of the image.
+    if ((size <= next - total / 10)) && ((size > 0)); then
+      next=$size
+      echo "lanai-copy-remove: $(((total - size) * 100 / total))% of $1/data.img removed"
+    fi
+  done
+
+  unlock_disk
+  trap - EXIT
+  [[ ./data.img -ef /dev/fd/$img ]] ||
+    die "$1/data.img was replaced during the run; the folder is left as it is"
+  # data.img goes last: until then a second run still sees a test copy.
+  for name in $LANAI_STORE_NAMES; do
+    [[ $name == data.img ]] || rm -f -- "./$name"
+  done
+  rm -f -- ./data.img
+  exec {img}>&-
+  [[ $real -ef . ]] || die "$1 was moved during the run; its files are gone, and the empty folder is left"
+  cd /
+  rmdir -- "$real" || die "$1 is not empty; its disk image is gone"
+  echo "removed $real"
+}
+
+main "$@"
